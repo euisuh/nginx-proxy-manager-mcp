@@ -18,6 +18,8 @@ jobs:
           python-version: '3.12'
       - run: pip install ruff
       - run: ruff check .
+      - run: pip install -e . mypy
+      - run: mypy
       - name: Validate compose file
         run: docker compose config --quiet
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, TYPE_CHECKING
+from typing import Annotated, TYPE_CHECKING, Any
 
 from pydantic import Field
 
@@ -40,7 +40,7 @@ class DiagnoseTools:
         redirection_hosts = self.client.get("/nginx/redirection-hosts")
         certificates = self.client.get("/nginx/certificates")
         certificate_by_id = {cert["id"]: cert for cert in certificates}
-        result = {}
+        result: dict[str, Any] = {}
         host_keys = (
             "id", "domain_names", "forward_scheme", "forward_host", "forward_port",
             "forward_domain_name", "forward_http_code", "enabled", "certificate_id",

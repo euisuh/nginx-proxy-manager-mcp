@@ -43,3 +43,7 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F"]
 ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["nginx_proxy_manager_mcp"]

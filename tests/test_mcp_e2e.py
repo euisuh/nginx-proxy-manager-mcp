@@ -213,6 +213,22 @@ def test_location_rejects_boolean_port(npm):
     assert not route.called
 
 
+@pytest.mark.parametrize("path", ["/api/%20v1", "/", "= /api", "/api ", "/api\n", "/api#fragment", "/api%xx"])
+def test_custom_locations_require_literal_paths(npm, path):
+    route = npm.post(f"{NPM}/nginx/proxy-hosts").respond(201, json={"id": 1})
+    args = {
+        "domain_names": ["app.example.com"], "forward_scheme": "http", "forward_host": "app", "forward_port": 80,
+        "locations": [{"path": path, "forward_scheme": "http", "forward_host": "app", "forward_port": 80}],
+    }
+    if path in {"/api/%20v1", "/"}:
+        call("create_proxy_host", args)
+        assert route.called
+    else:
+        with pytest.raises(ToolError, match="literal URL path"):
+            call("create_proxy_host", args)
+        assert not route.called
+
+
 def test_audit_resources_available_in_read_only_mode(npm):
     import json
 

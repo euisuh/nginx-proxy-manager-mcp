@@ -1,6 +1,8 @@
 import pytest
 import respx
 import httpx
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMClient, NPMConnectionError
 
 
@@ -46,6 +48,29 @@ def test_reauth_on_401():
     result = client.get("/nginx/proxy-hosts")
     assert result == [{"id": 1}]
     assert call_count == 2
+
+
+def test_concurrent_401s_refresh_once(monkeypatch):
+    expired_requests = Barrier(2, timeout=5)
+    auth_requests = []
+
+    def respond(request):
+        if request.url.path == "/api/tokens":
+            auth_requests.append(request)
+            return httpx.Response(200, json={"token": "new-token"})
+        if request.headers["Authorization"] == "Bearer expired":
+            expired_requests.wait()
+            return httpx.Response(401)
+        assert request.headers["Authorization"] == "Bearer new-token"
+        return httpx.Response(200, json=[])
+
+    with NPMClient() as client, httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        monkeypatch.setattr(client._http, "request", http.request)
+        client.token = "expired"
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            requests = [workers.submit(client.get, "/nginx/proxy-hosts") for _ in range(2)]
+            assert [request.result() for request in requests] == [[], []]
+    assert len(auth_requests) == 1
 
 
 @respx.mock

@@ -32,8 +32,9 @@ def tool_names(mcp):
 
 
 @pytest.mark.parametrize("value, enabled", [
-    ("1", True), ("true", True), ("YES", True), ("TrUe", True),
-    ("0", False), (None, False), ("false", False), ("", False), ("other", False),
+    ("1", True), ("true", True), ("YES", True), ("TrUe", True), (" true \t", True),
+    ("0", False), (None, False), ("false", False), (" no ", False),
+    ("", None), ("other", None), (" \t", None),
 ])
 def test_build_server_reads_env(monkeypatch, capsys, value, enabled):
     mcp = FastMCP("read-only-env-test")
@@ -45,6 +46,14 @@ def test_build_server_reads_env(monkeypatch, capsys, value, enabled):
         monkeypatch.delenv("NPM_READ_ONLY", raising=False)
     else:
         monkeypatch.setenv("NPM_READ_ONLY", value)
+
+    if enabled is None:
+        with pytest.raises(SystemExit) as exc:
+            server.build_server()
+        assert exc.value.code == 1
+        assert "NPM_READ_ONLY" in capsys.readouterr().err
+        assert not tool_names(mcp)
+        return
 
     assert server.build_server() is mcp
     names = tool_names(mcp)

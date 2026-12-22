@@ -12,6 +12,27 @@ from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMClient, NPMConnec
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 
+class HTTPAllowlistMiddleware:
+    """Validate the request authority and any browser Origin before routing."""
+
+    def __init__(self, app: ASGIApp, hosts: set[bytes], origins: set[bytes]) -> None:
+        self.app = app
+        self.hosts = hosts
+        self.origins = origins
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            headers = scope.get("headers", [])
+            hosts = [value.lower() for key, value in headers if key.lower() == b"host"]
+            origins = [value.lower() for key, value in headers if key.lower() == b"origin"]
+            if len(hosts) != 1 or hosts[0] not in self.hosts or (
+                origins and (len(origins) != 1 or origins[0] not in self.origins)
+            ):
+                await JSONResponse({"error": "forbidden"}, status_code=403)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 class HealthCheckMiddleware:
     """Serve an unauthenticated liveness endpoint for HTTP transports."""
 

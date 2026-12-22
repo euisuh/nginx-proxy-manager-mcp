@@ -75,15 +75,16 @@ def test_streamable_http_endpoint_enforces_bearer_auth(monkeypatch):
     from fastmcp import FastMCP
     from starlette.testclient import TestClient
 
-    from nginx_proxy_manager_mcp.server import get_sse_middleware
+    from nginx_proxy_manager_mcp.server import get_http_middleware
 
     monkeypatch.setenv("MCP_BEARER_TOKEN", "test-token")
-    app = FastMCP("test").http_app(transport="http", middleware=get_sse_middleware(), json_response=True)
+    app = FastMCP("test").http_app(transport="http", middleware=get_http_middleware("127.0.0.1", 8000), json_response=True)
     initialize = {
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
     }
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        assert client.post("/mcp", json=initialize, headers={"Origin": "https://unlisted.example"}).status_code == 403
         assert client.get("/healthz").status_code == 200
         assert client.post("/mcp", json=initialize).status_code == 401
         response = client.post("/mcp", json=initialize, headers={

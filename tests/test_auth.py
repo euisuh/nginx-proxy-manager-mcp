@@ -1,9 +1,10 @@
 import anyio
+import pytest
 from starlette.middleware.exceptions import ExceptionMiddleware
 from starlette.responses import JSONResponse
 
 from nginx_proxy_manager_mcp.auth import BearerTokenAuthMiddleware, HealthCheckMiddleware
-from nginx_proxy_manager_mcp.server import get_sse_middleware
+from nginx_proxy_manager_mcp.server import get_http_middleware, get_sse_middleware
 
 
 async def ok_app(scope, receive, send):
@@ -103,6 +104,25 @@ def test_malformed_bearer_header_returns_401():
     app = BearerTokenAuthMiddleware(ok_app, token="secret")
     messages = anyio.run(collect_response, app, [(b"authorization", b"Bearer \xff")])
     assert response_status(messages) == 401
+
+
+@pytest.mark.parametrize(("headers", "status"), [
+    ([(b"host", b"localhost:8000")], 200),
+    ([(b"host", b"[::1]:8000"), (b"origin", b"http://[::1]:8000")], 200),
+    ([(b"host", b"mcp.example.com"), (b"origin", b"https://ui.example.com")], 200),
+    ([(b"host", b"unlisted.example")], 403),
+    ([(b"host", b"localhost:8000"), (b"origin", b"null")], 403),
+    ([(b"host", b"localhost:8000"), (b"origin", b"http://localhost:9000")], 403),
+    ([(b"host", b"localhost:8000"), (b"origin", b"http://localhost:8000"), (b"origin", b"http://localhost:8000")], 403),
+    ([(b"host", b"localhost:8000"), (b"host", b"localhost:8000")], 403),
+    ([], 403),
+])
+def test_http_allowlists(monkeypatch, headers, status):
+    monkeypatch.delenv("MCP_BEARER_TOKEN", raising=False)
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", " mcp.example.com ")
+    monkeypatch.setenv("MCP_ALLOWED_ORIGINS", "https://ui.example.com")
+    app = apply_middleware(ok_app, get_http_middleware("0.0.0.0", 8000))
+    assert response_status(anyio.run(collect_response, app, headers)) == status
 
 
 def test_readiness_reports_npm_access_without_error_details():

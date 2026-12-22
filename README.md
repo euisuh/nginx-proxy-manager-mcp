@@ -134,8 +134,11 @@ services:
       MCP_HOST: 0.0.0.0
       MCP_PORT: 8000
       NPM_READ_ONLY: ${NPM_READ_ONLY:-false}
+      NPM_TLS_PROBE_HOST: ${NPM_TLS_PROBE_HOST:-}
       MCP_ALLOW_UNAUTHENTICATED: ${MCP_ALLOW_UNAUTHENTICATED:-false}
       MCP_BEARER_TOKEN: ${MCP_BEARER_TOKEN:-}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
     ports:
       - "127.0.0.1:8000:8000"
 ```
@@ -265,10 +268,13 @@ Example client config:
 | `NPM_URL` | yes | — | Base URL of the NPM admin API (`http://app:81` inside Docker) |
 | `NPM_EMAIL` | yes | — | Email of the NPM user the server logs in as (see [NPM credential scope](#npm-credential-scope)) |
 | `NPM_PASSWORD` | yes | — | That user's password |
-| `NPM_READ_ONLY` | no | disabled | `1`, `true`, or `yes` (case-insensitive) registers only `list_`, `get_`, and `find_` tools; all other values disable read-only mode |
+| `NPM_READ_ONLY` | no | `false` | `1`, `true`, or `yes` enables read-only tools only. `0`, `false`, or `no` enables all tools. Values are trimmed and case-insensitive. Other values fail startup. |
 | `MCP_ALLOW_UNAUTHENTICATED` | no | `false` | Allow HTTP or SSE without a bearer token on a non-loopback bind |
 | `MCP_TRANSPORT` | no | `sse` | MCP transport: `http` (alias `streamable-http`), `sse` (legacy), or `stdio` |
 | `MCP_HOST` | no | `127.0.0.1` | Bind address for HTTP and SSE; Docker Compose sets `0.0.0.0` inside the container while publishing only to localhost |
+| `MCP_ALLOWED_HOSTS` | no | unset | Additional exact HTTP Host values, comma-separated. Include the port when clients send one. |
+| `MCP_ALLOWED_ORIGINS` | no | unset | Additional exact browser origins, comma-separated. Include the scheme and any non-default port. |
+| `NPM_TLS_PROBE_HOST` | no | unset | NPM TLS listener hostname or IP as seen by the MCP server. Enables the certificate deployment resource on port 443. |
 | `MCP_PORT` | no | `8000` | Bind port for HTTP and SSE |
 | `MCP_BEARER_TOKEN` | no | — | Bearer token for Streamable HTTP and SSE requests |
 
@@ -312,9 +318,11 @@ Certificate issuance and renewal use longer timeouts. If a certificate request t
 
 Proxy and redirection host create and update tools accept `advanced_config`, `http2_support`, `hsts_enabled`, and `hsts_subdomains`. Proxy host tools also accept `locations`. Pass an empty list to clear custom locations. Supplying nonempty Nginx directives, including within custom locations, requires the operator to set `NPM_ALLOW_ADVANCED_CONFIG=true` on the MCP server. Omitted fields preserve existing directives, and empty strings can clear them.
 
+New or replacement location paths must start with `/` and use ASCII letters, digits, `/`, `.`, `_`, `~`, `-`, or percent-encoded bytes. The path is passed as a literal Nginx location prefix.
+
 Clients that support MCP resources can attach `npm://hosts` for a compact routing inventory or `npm://certs/expiring` for the 30-day certificate report. Both resources are available in read-only mode.
 
-For continuous TLS monitoring over HTTP, scrape `/metrics` and optionally compare the configured expiry against endpoint probes. See the [TLS observatory guide](docs/tls-observatory.md).
+Read `npm://certs/deployment/{certificate_id}/{domain}` after renewal to compare NPM’s expiry with the verified leaf served by the configured TLS listener. For continuous TLS monitoring, see the [TLS observatory guide](docs/tls-observatory.md).
 
 ## Development
 
@@ -342,6 +350,8 @@ Publishing requires the live NPM matrix to pass. Release builds use pinned actio
 ## Security
 
 Anything that can reach this MCP server has the NPM permissions of the account in `NPM_EMAIL`, so it can change proxy hosts and certificates.
+
+HTTP and SSE accept loopback Host values plus a concrete bind hostname or IP by default. Requests with an Origin header must match an allowed origin. The default origins are `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on `MCP_PORT`. Set `MCP_ALLOWED_HOSTS=mcp.example.com` when a reverse proxy forwards that Host, and add `MCP_ALLOWED_ORIGINS=https://mcp.example.com` if browser clients send that Origin. Native clients can omit Origin. The checks also apply to health and metrics routes. [MCP transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
 ### NPM credential scope
 

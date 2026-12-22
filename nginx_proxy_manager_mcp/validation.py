@@ -55,7 +55,7 @@ def _validate_hostname(value: str, *, allow_wildcard: bool) -> str:
     if not host or len(host) > 253:
         raise ValueError("hostname must be 1-253 characters")
     labels = host.split(".")
-    if any(not _DOMAIN_LABEL_RE.match(label) for label in labels):
+    if any(not _DOMAIN_LABEL_RE.fullmatch(label) for label in labels):
         raise ValueError("hostname contains an invalid DNS label")
     return value
 
@@ -151,8 +151,9 @@ def validate_proxy_locations(locations: list[dict]) -> None:
             raise ValueError("each location requires path, forward_scheme, forward_host and forward_port")
         if location.keys() - required - {"advanced_config"}:
             raise ValueError("location contains unsupported fields")
-        if not isinstance(location["path"], str) or not location["path"].strip():
-            raise ValueError("location path must be a non-empty string")
+        path = location["path"]
+        if not isinstance(path, str) or not re.fullmatch(r"/(?:[A-Za-z0-9/._~-]|%[0-9A-Fa-f]{2})*", path):
+            raise ValueError("location path must be a literal URL path starting with '/'")
         validate_forward_scheme(location["forward_scheme"])
         validate_host(location["forward_host"], "location forward_host")
         validate_port(location["forward_port"], "location forward_port")

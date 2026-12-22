@@ -1,4 +1,6 @@
 import asyncio
+import json
+import ssl
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, call
 
@@ -168,6 +170,56 @@ def test_routing_wildcard_can_cover_multiple_labels():
 
     assert _matches("a.b.example.com", ["*.example.com"], route=True)
     assert not _matches("a.b.example.com", ["*.example.com"])
+
+
+@pytest.mark.parametrize(("not_after", "status"), [
+    ("Oct 25 00:00:00 2026 GMT", "expiry_matches"),
+    ("Oct 24 00:00:00 2026 GMT", "served_expires_earlier"),
+    ("Oct 26 00:00:00 2026 GMT", "served_expires_later"),
+])
+def test_certificate_deployment_resource_is_read_only(monkeypatch, not_after, status):
+    from fastmcp import Client
+
+    monkeypatch.setenv("NPM_TLS_PROBE_HOST", "npm-edge.test")
+    connect = MagicMock()
+    context = MagicMock()
+    context.wrap_socket.return_value.__enter__.return_value.getpeercert.return_value = {"notAfter": not_after}
+    monkeypatch.setattr("socket.create_connection", connect)
+    monkeypatch.setattr("ssl.create_default_context", lambda: context)
+    npm = MagicMock()
+    npm.get.return_value = {"domain_names": ["*.example.com"], "expires_on": "2026-10-25 00:00:00"}
+    mcp = FastMCP("test")
+    register_all(mcp, npm, read_only=True)
+
+    async def read():
+        async with Client(mcp) as mcp_client:
+            resource = await mcp_client.read_resource("npm://certs/deployment/10/App.Example.com")
+            return json.loads(resource[0].text)
+
+    assert asyncio.run(read())["status"] == status
+    npm.get.assert_called_once_with("/nginx/certificates/10")
+    connect.assert_called_once_with(("npm-edge.test", 443), timeout=5)
+    context.wrap_socket.assert_called_once_with(connect.return_value.__enter__.return_value, server_hostname="app.example.com")
+
+
+def test_certificate_deployment_surfaces_verification_failure(monkeypatch, tools, data):
+    monkeypatch.setenv("NPM_TLS_PROBE_HOST", "npm-edge.test")
+    data["/nginx/certificates/10"] = data["/nginx/certificates"][0]
+    connect = MagicMock()
+    context = MagicMock()
+    error = ssl.SSLCertVerificationError()
+    error.verify_message = "certificate has expired"
+    context.wrap_socket.side_effect = error
+    monkeypatch.setattr("socket.create_connection", connect)
+    monkeypatch.setattr("ssl.create_default_context", lambda: context)
+
+    assert tools.certificate_deployment(10, "example.com") == {"status": "domain_not_covered"}
+    connect.assert_not_called()
+    assert tools.certificate_deployment(10, "app.example.com") == {
+        "configured_expires_on": "2026-10-25T00:00:00+00:00",
+        "status": "certificate_unverified",
+        "detail": "certificate has expired",
+    }
 
 
 

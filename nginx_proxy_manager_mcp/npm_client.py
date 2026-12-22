@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from threading import Lock
 from typing import Any
 
 import httpx
@@ -43,6 +44,7 @@ class NPMClient:
         self._email = os.environ["NPM_EMAIL"]
         self._password = os.environ["NPM_PASSWORD"]
         self.token: str | None = None
+        self._token_lock = Lock()
         self._version: tuple[int, int] | None = None
         self._http = httpx.Client(timeout=30)
 
@@ -103,7 +105,7 @@ class NPMClient:
             detail = resp.reason_phrase or "request failed"
         raise NPMAPIError(method, path, resp.status_code, self._redact(detail, secrets)[:512])
 
-    def _authenticate(self) -> None:
+    def _authenticate(self) -> str:
         resp = self._send(
             "POST", "/tokens", json={"identity": self._email, "secret": self._password},
         )
@@ -116,10 +118,14 @@ class NPMClient:
             token = None
         if not isinstance(token, str) or not token:
             raise NPMAPIError("POST", "/tokens", resp.status_code, "invalid authentication response")
-        self.token = token
+        return token
 
-    def _auth_headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.token}"}
+    def _refresh_token(self, rejected_token: str | None) -> str:
+        with self._token_lock:
+            token = self.token
+            if not token or token == rejected_token:
+                self.token = token = self._authenticate()
+            return token
 
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
         payload = kwargs.get("json") or {}
@@ -130,12 +136,11 @@ class NPMClient:
             propagation = meta.get("propagation_seconds") or 0
             read_timeout = 3600 if path.endswith("/renew") else min(3600, max(300, propagation + 120))
             kwargs.setdefault("timeout", httpx.Timeout(30, read=read_timeout))
-        if not self.token:
-            self._authenticate()
-        resp = self._send(method, path, headers=self._auth_headers(), sensitive=sensitive, **kwargs)
+        token = self.token or self._refresh_token(None)
+        resp = self._send(method, path, headers={"Authorization": f"Bearer {token}"}, sensitive=sensitive, **kwargs)
         if resp.status_code == 401:
-            self._authenticate()
-            resp = self._send(method, path, headers=self._auth_headers(), sensitive=sensitive, **kwargs)
+            token = self._refresh_token(token)
+            resp = self._send(method, path, headers={"Authorization": f"Bearer {token}"}, sensitive=sensitive, **kwargs)
         if resp.status_code == 401:
             raise NPMAPIError(method, path, resp.status_code, "bad credentials")
         if not resp.is_success:

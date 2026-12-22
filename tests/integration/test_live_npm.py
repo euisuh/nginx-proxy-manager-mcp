@@ -128,6 +128,14 @@ def test_access_list_update_preserves_basic_auth(client):
         host_id = proxy.create_proxy_host([domain], "http", "127.0.0.1", 81, access_list_id=list_id)["id"]
         try:
             headers = {"Host": domain}
+            # NPM signals a reload before new Nginx workers begin serving this host.
+            deadline = time.monotonic() + 5
+            while True:
+                response = httpx.get(f"{PROXY}/api/", headers=headers, auth=credentials, timeout=5)
+                if response.status_code == 200 and response.headers.get("content-type", "").startswith("application/json"):
+                    break
+                assert time.monotonic() < deadline, f"proxy did not reach the NPM API: {response.status_code}"
+                time.sleep(0.1)
             assert httpx.get(PROXY, headers=headers, timeout=5).status_code == 401
             assert httpx.get(PROXY, headers=headers, auth=credentials, timeout=5).status_code == 200
 

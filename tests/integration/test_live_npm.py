@@ -122,7 +122,10 @@ def test_access_list_update_preserves_basic_auth(client):
     domain = "protected.example.test"
     credentials = ("alice", "integration-alice")
     list_id = access.create_access_list(
-        "Private", items=[{"username": credentials[0], "password": credentials[1]}],
+        "Private",
+        # NPM 2.12 adds a deny-all rule even when the IP rule list is empty.
+        clients=[{"directive": "allow", "address": "0.0.0.0/0"}],
+        items=[{"username": credentials[0], "password": credentials[1]}],
     )["id"]
     try:
         host_id = proxy.create_proxy_host([domain], "http", "127.0.0.1", 81, access_list_id=list_id)["id"]
@@ -154,6 +157,7 @@ def test_access_list_update_preserves_basic_auth(client):
 
 
 def test_expiring_certificates_parse_real_npm_timestamp(client, tmp_path):
+    from nginx_proxy_manager_mcp.npm_client import NPMClient
     from nginx_proxy_manager_mcp.tools.diagnose import DiagnoseTools
     from nginx_proxy_manager_mcp.tools.ssl_certs import SSLCertTools
 
@@ -165,10 +169,12 @@ def test_expiring_certificates_parse_real_npm_timestamp(client, tmp_path):
     ], check=True, capture_output=True)
     cert_id = client.post("/nginx/certificates", json={"provider": "other", "nice_name": domain})["id"]
     try:
-        client.post(f"/nginx/certificates/{cert_id}/upload", files={
-            "certificate": (cert.name, cert.read_bytes()),
-            "certificate_key": (key.name, key.read_bytes()),
-        })
+        # Earlier resource changes reload Nginx and can close pooled connections.
+        with NPMClient() as uploader:
+            uploader.post(f"/nginx/certificates/{cert_id}/upload", files={
+                "certificate": (cert.name, cert.read_bytes()),
+                "certificate_key": (key.name, key.read_bytes()),
+            })
         expiry = next(row for row in DiagnoseTools(client).list_expiring_certificates() if row["id"] == cert_id)
         assert expiry["days_left"] in {1, 2}
         assert expiry["expires_on"]

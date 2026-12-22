@@ -142,14 +142,18 @@ def test_create_access_list_redacts_preview_and_response(npm):
 def test_certificate_timeout_recovers_matching_record(npm):
     from datetime import datetime, timezone
 
-    post = npm.post(f"{NPM}/nginx/certificates").mock(side_effect=httpx.ReadTimeout("slow ACME"))
     cert = {
         "id": 9, "provider": "letsencrypt", "domain_names": ["a.example.com"],
-        "created_on": datetime.now(timezone.utc).isoformat(),
     }
-    npm.get(f"{NPM}/nginx/certificates").respond(200, json=[cert, {
-        **cert, "id": 8, "created_on": "2020-01-01 00:00:00",
-    }])
+
+    def create_then_timeout(request):
+        cert["created_on"] = datetime.now(timezone.utc).isoformat()
+        raise httpx.ReadTimeout("slow ACME", request=request)
+
+    post = npm.post(f"{NPM}/nginx/certificates").mock(side_effect=create_then_timeout)
+    npm.get(f"{NPM}/nginx/certificates").mock(side_effect=lambda request: httpx.Response(
+        200, json=[cert, {**cert, "id": 8, "created_on": "2020-01-01 00:00:00"}],
+    ))
     proxy = npm.post(f"{NPM}/nginx/proxy-hosts")
     result = call("create_proxy_host_with_letsencrypt", {
         "domain_names": ["a.example.com"], "forward_scheme": "http",

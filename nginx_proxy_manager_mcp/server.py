@@ -16,8 +16,6 @@ from nginx_proxy_manager_mcp.tools.redirection_hosts import register_redirection
 from nginx_proxy_manager_mcp.tools.ssl_certs import register_ssl_cert_tools
 from nginx_proxy_manager_mcp.tools.streams import register_stream_tools
 
-mcp = FastMCP("nginx-proxy-manager-mcp")
-
 
 def validate_env() -> None:
     required = ["NPM_URL", "NPM_EMAIL", "NPM_PASSWORD"]
@@ -81,6 +79,7 @@ def build_server(client: NPMClient | None = None) -> FastMCP:
         validate_env()
         client = NPMClient()
     read_only = os.environ.get("NPM_READ_ONLY", "").lower() in {"1", "true", "yes"}
+    mcp = FastMCP("nginx-proxy-manager-mcp")
     register_all(mcp, client, read_only)
     if read_only:
         print("NPM read-only mode: mutating tools disabled", file=sys.stderr)

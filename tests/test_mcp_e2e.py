@@ -176,7 +176,8 @@ def test_combined_proxy_creation_requires_valid_id(npm, status, payload):
 
 
 @pytest.mark.parametrize("kind", ["proxy", "redirection"])
-def test_advanced_host_settings_on_create_and_update(npm, kind):
+def test_advanced_host_settings_on_create_and_update(npm, kind, monkeypatch):
+    monkeypatch.setenv("NPM_ALLOW_ADVANCED_CONFIG", "true")
     import json
 
     path = f"{NPM}/nginx/{kind}-hosts"
@@ -184,7 +185,8 @@ def test_advanced_host_settings_on_create_and_update(npm, kind):
     args = {"domain_names": ["a.example.com"]}
     if kind == "proxy":
         args.update(forward_host="app", forward_port=80, forward_scheme="http")
-        fields["locations"] = [{"path": "/api", "forward_scheme": "http", "forward_host": "app", "forward_port": 8080}]
+        fields["locations"] = [{"path": "/api", "forward_scheme": "http", "forward_host": "app", "forward_port": 8080,
+                                "advanced_config": "# location config"}]
     else:
         args["forward_domain_name"] = "example.com"
     post = npm.post(path).respond(201, json={"id": 1})
@@ -214,6 +216,8 @@ def test_location_rejects_boolean_port(npm):
 def test_audit_resources_available_in_read_only_mode(npm):
     import json
 
+    npm.get(f"{NPM}/nginx/streams").respond(200, json=[])
+
     npm.get(f"{NPM}/nginx/proxy-hosts").respond(200, json=[{"id": 1, "advanced_config": "private"}])
     npm.get(f"{NPM}/nginx/redirection-hosts").respond(200, json=[])
     npm.get(f"{NPM}/nginx/certificates").respond(200, json=[
@@ -230,3 +234,42 @@ def test_audit_resources_available_in_read_only_mode(npm):
             assert json.loads(certs[0].text)[0]["id"] == 2
 
     asyncio.run(run())
+
+
+
+@pytest.mark.parametrize(("tool", "args"), [
+    ("create_proxy_host", {"domain_names": ["app.example.com"], "forward_scheme": "http",
+                           "forward_host": "app", "forward_port": 80, "advanced_config": "# custom"}),
+    ("update_proxy_host", {"id": 1, "locations": [{"path": "/api", "forward_scheme": "http",
+                            "forward_host": "app", "forward_port": 80, "advanced_config": "# custom"}]}),
+    ("update_redirection_host", {"id": 1, "advanced_config": "# custom"}),
+])
+def test_advanced_config_requires_operator_opt_in(npm, monkeypatch, tool, args):
+    monkeypatch.delenv("NPM_ALLOW_ADVANCED_CONFIG", raising=False)
+    with pytest.raises(ToolError, match="NPM_ALLOW_ADVANCED_CONFIG"):
+        call(tool, args)
+
+
+@pytest.mark.parametrize(("tool", "args"), [
+    ("list_certificates", {}),
+    ("get_certificate", {"id": 1}),
+    ("find_host_by_domain", {"domain": "app.example.com"}),
+])
+def test_certificate_tools_omit_private_material(npm, tool, args):
+    cert = {"id": 1, "domain_names": ["app.example.com"], "meta": {
+        "certificate_key": "private-key-sentinel", "dns_provider_credentials": "dns-sentinel",
+        "keep": True,
+    }}
+    if tool == "get_certificate":
+        npm.get(f"{NPM}/nginx/certificates/1").respond(200, json=cert)
+    else:
+        npm.get(f"{NPM}/nginx/certificates").respond(200, json=[cert])
+    if tool == "find_host_by_domain":
+        npm.get(f"{NPM}/nginx/proxy-hosts").respond(200, json=[])
+        npm.get(f"{NPM}/nginx/redirection-hosts").respond(200, json=[])
+    result = call(tool, args).data
+    if tool == "find_host_by_domain":
+        result = result["certificates"]
+    if tool != "get_certificate":
+        result = result[0]
+    assert result["meta"] == {"keep": True}

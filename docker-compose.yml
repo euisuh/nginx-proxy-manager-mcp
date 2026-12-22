@@ -1,6 +1,6 @@
 services:
   app:
-    image: 'jc21/nginx-proxy-manager:2.16.0@sha256:4393e642e233e5efd5adeb7f10918d4aaea71c9ed875b94190273fc8e87f9594'
+    image: 'jc21/nginx-proxy-manager:2.17.1@sha256:d2af7b6fd844a03d20a4db93d0ec78391d66a87d71682ea84865bbb2493ad7de'
     restart: unless-stopped
     ports:
       - '80:80'    # Public HTTP Port
@@ -20,6 +20,7 @@ services:
       MCP_TRANSPORT: http
       MCP_HOST: 0.0.0.0
       MCP_PORT: 8000
+      NPM_ALLOW_ADVANCED_CONFIG: ${NPM_ALLOW_ADVANCED_CONFIG:-false}
       NPM_READ_ONLY: ${NPM_READ_ONLY:-false}
       MCP_ALLOW_UNAUTHENTICATED: ${MCP_ALLOW_UNAUTHENTICATED:-false}
       MCP_BEARER_TOKEN: ${MCP_BEARER_TOKEN:-}

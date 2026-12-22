@@ -214,14 +214,14 @@ def test_certificate_requests_get_a_longer_read_timeout():
 @respx.mock
 def test_error_redacts_known_credentials_and_caps_detail():
     respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt-sentinel"})
-    respx.post("http://npm.test/api/nginx/access-lists").respond(
-        500, text="http://user:pass@npm.test testpass jwt-sentinel basic-sentinel " + "x" * 1000,
+    respx.get("http://npm.test/api/nginx/proxy-hosts").respond(
+        500, text="http://user:pass@npm.test testpass jwt-sentinel " + "x" * 1000,
     )
     with pytest.raises(NPMAPIError) as exc:
-        NPMClient().post("/nginx/access-lists", json={"items": [{"password": "basic-sentinel"}]})
+        NPMClient().get("/nginx/proxy-hosts")
     assert len(exc.value.detail) == 512
     assert "http://npm.test" in exc.value.detail
-    for secret in ("user:pass", "testpass", "jwt-sentinel", "basic-sentinel"):
+    for secret in ("user:pass", "testpass", "jwt-sentinel"):
         assert secret not in str(exc.value)
 
 
@@ -232,3 +232,30 @@ def test_login_failure_omits_upstream_response_body():
         NPMClient().get("/nginx/streams")
     assert "testpass" not in str(exc.value)
     assert "upstream-sensitive" not in str(exc.value)
+
+
+
+@respx.mock
+def test_structured_error_omits_sensitive_fields_before_stringification():
+    respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt"})
+    respx.get("http://npm.test/api/nginx/proxy-hosts").respond(
+        400, json={"error": {"context": [{"password": r"secret\with-escapes", "field": "name"}]}},
+    )
+    with pytest.raises(NPMAPIError) as exc:
+        NPMClient().get("/nginx/proxy-hosts")
+    assert exc.value.detail == "{'context': [{'field': 'name'}]}"
+
+
+@pytest.mark.parametrize("path, payload", [
+    ("/nginx/access-lists", {"items": [{"password": r"secret\with-escapes"}]}),
+    ("/nginx/certificates", {"meta": {"dns_provider_credentials": r"secret\with-escapes"}}),
+])
+@respx.mock
+def test_credential_writes_suppress_upstream_error_bodies(path, payload):
+    respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt"})
+    respx.post(f"http://npm.test/api{path}").respond(
+        400, json={"error": {"arbitrary_field": payload}},
+    )
+    with pytest.raises(NPMAPIError, match="HTTP 400: request failed") as exc:
+        NPMClient().post(path, json=payload)
+    assert "with-escapes" not in str(exc.value)

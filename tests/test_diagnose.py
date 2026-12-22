@@ -32,6 +32,7 @@ def data():
             {"id": 12, "domain_names": ["old.org"], "provider": "letsencrypt",
              "expires_on": "2026-10-10T00:00:00Z"},
         ],
+        "/nginx/streams": [],
     }
 
 
@@ -70,7 +71,7 @@ def test_find_exact_case_and_wildcard(tools, client, data, domain):
         ],
         "certificates": [data["/nginx/certificates"][0]],
     }
-    assert client.mock_calls == [call.get(path) for path in data]
+    assert client.mock_calls == [call.get(path) for path in data if path != "/nginx/streams"]
 
 
 @pytest.mark.parametrize("domain", ["example.com", "absent.org", "badexample.com"])
@@ -93,10 +94,11 @@ def test_find_validates_domain_before_fetch(tools, client, domain):
 
 
 def test_expiry_window_sorted_expired_and_used_by(tools, client, data):
+    data["/nginx/streams"] = [{"id": 30, "certificate_id": 12}, {"id": 31, "certificate_id": 10}]
     assert tools.list_expiring_certificates() == [
-        {**data["/nginx/certificates"][2], "days_left": -8, "used_by": []},
+        {**data["/nginx/certificates"][2], "days_left": -8, "used_by": [{"type": "stream", "id": 30}]},
         {**data["/nginx/certificates"][0], "days_left": 7,
-         "used_by": [{"type": "proxy_host", "id": 1}, {"type": "redirection_host", "id": 4}]},
+         "used_by": [{"type": "proxy_host", "id": 1}, {"type": "redirection_host", "id": 4}, {"type": "stream", "id": 31}]},
     ]
     assert client.mock_calls == [call.get(path) for path in data]
 
@@ -166,3 +168,37 @@ def test_routing_wildcard_can_cover_multiple_labels():
 
     assert _matches("a.b.example.com", ["*.example.com"], route=True)
     assert not _matches("a.b.example.com", ["*.example.com"])
+
+
+
+def test_metrics_publish_configured_expiry_with_http_auth(client):
+    from starlette.middleware import Middleware
+    from starlette.testclient import TestClient
+
+    from nginx_proxy_manager_mcp.auth import BearerTokenAuthMiddleware
+    from nginx_proxy_manager_mcp.npm_client import NPMConnectionError
+
+    client.get.side_effect = None
+    client.get.return_value = [
+        {"id": 10, "expires_on": "2038-01-19T03:14:07Z", "domain_names": ["internal.example"]},
+        {"id": 20, "expires_on": "invalid"},
+        {"id": "bad", "expires_on": "2038-01-19T03:14:07Z"},
+    ]
+    mcp = FastMCP("metrics")
+    register_diagnose_tools(mcp, client, read_only=True)
+    app = mcp.http_app(middleware=[Middleware(BearerTokenAuthMiddleware, token="test")])
+    http = TestClient(app)
+    assert http.get("/metrics").status_code == 401
+    client.get.assert_not_called()
+    headers = {"Authorization": "Bearer test"}
+    response = http.get("/metrics", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain; version=0.0.4")
+    assert response.text.splitlines()[-1] == 'npm_certificate_expiry_timestamp_seconds{certificate_id="10"} 2147483647.0'
+    assert "internal.example" not in response.text
+    client.get.assert_called_once_with("/nginx/certificates", timeout=5)
+
+    client.get.side_effect = NPMConnectionError("private failure detail")
+    response = http.get("/metrics", headers=headers)
+    assert response.status_code == 503
+    assert "private failure detail" not in response.text

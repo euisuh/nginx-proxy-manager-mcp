@@ -9,7 +9,7 @@ if TYPE_CHECKING:
 
 from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.filters import filter_items
-from nginx_proxy_manager_mcp.tools.payloads import update_payload
+from nginx_proxy_manager_mcp.tools.payloads import resource_update_lock, update_payload
 from nginx_proxy_manager_mcp.tools.previews import dry_run_preview
 from nginx_proxy_manager_mcp.validation import (
     validate_host,
@@ -92,25 +92,26 @@ class StreamTools:
             validate_host(forwarding_host, "forwarding_host")
         if forwarding_port is not None:
             validate_port(forwarding_port, "forwarding_port")
-        existing = self.client.get(f"/nginx/streams/{id}")
-        merged_tcp = tcp_forwarding if tcp_forwarding is not None else existing.get("tcp_forwarding", True)
-        merged_udp = udp_forwarding if udp_forwarding is not None else existing.get("udp_forwarding", False)
-        validate_stream_protocols(merged_tcp, merged_udp)
-        updates = {
-            k: v
-            for k, v in {
-                "incoming_port": incoming_port,
-                "forwarding_host": forwarding_host,
-                "forwarding_port": forwarding_port,
-                "tcp_forwarding": tcp_forwarding,
-                "udp_forwarding": udp_forwarding,
-            }.items()
-            if v is not None
-        }
-        existing = update_payload("streams", existing, updates)
-        if dry_run:
-            return dry_run_preview("PUT", f"/nginx/streams/{id}", existing)
-        return self.client.put(f"/nginx/streams/{id}", json=existing)
+        with resource_update_lock("streams", id):
+            existing = self.client.get(f"/nginx/streams/{id}")
+            merged_tcp = tcp_forwarding if tcp_forwarding is not None else existing.get("tcp_forwarding", True)
+            merged_udp = udp_forwarding if udp_forwarding is not None else existing.get("udp_forwarding", False)
+            validate_stream_protocols(merged_tcp, merged_udp)
+            updates = {
+                k: v
+                for k, v in {
+                    "incoming_port": incoming_port,
+                    "forwarding_host": forwarding_host,
+                    "forwarding_port": forwarding_port,
+                    "tcp_forwarding": tcp_forwarding,
+                    "udp_forwarding": udp_forwarding,
+                }.items()
+                if v is not None
+            }
+            existing = update_payload("streams", existing, updates)
+            if dry_run:
+                return dry_run_preview("PUT", f"/nginx/streams/{id}", existing)
+            return self.client.put(f"/nginx/streams/{id}", json=existing)
 
     def delete_stream(self, id: Annotated[StrictInt, Field(description="ID of the stream, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> bool | dict:
         """Permanently delete a TCP/UDP stream by ID; NPM stops forwarding that port immediately and this cannot be undone. List streams first to confirm the ID. Returns True on success. Set dry_run=True to preview the exact request without changing NPM."""

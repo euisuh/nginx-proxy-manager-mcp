@@ -1,8 +1,21 @@
+import json
 import os
 import re
 from typing import Any
 
 import httpx
+
+
+_CERTIFICATE_SECRETS = {"certificate_key", "dns_provider_credentials"}
+_ERROR_SECRETS = _CERTIFICATE_SECRETS | {"password", "secret", "token", "authorization", "hint"}
+
+
+def _omit_fields(value: Any, fields: set[str]) -> Any:
+    if isinstance(value, dict):
+        return {key: _omit_fields(item, fields) for key, item in value.items() if key.lower() not in fields}
+    if isinstance(value, list):
+        return [_omit_fields(item, fields) for item in value]
+    return value
 
 
 class NPMAPIError(RuntimeError):
@@ -33,7 +46,7 @@ class NPMClient:
         self._version: tuple[int, int] | None = None
         self._http = httpx.Client(timeout=30)
 
-    def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    def _send(self, method: str, path: str, *, sensitive: bool = False, **kwargs: Any) -> httpx.Response:
         method = method.upper()
         try:
             return self._http.request(method, f"{self.base_url}/api{path}", **kwargs)
@@ -45,9 +58,12 @@ class NPMClient:
                     advice += "; check list_certificates before retrying"
             raise NPMTimeoutError(f"NPM timed out ({method} {path}){advice}") from None
         except httpx.RequestError as exc:
+            detail = type(exc).__name__
+            if not sensitive:
+                detail += f": {self._redact(str(exc))}"
             raise NPMConnectionError(
                 f"Cannot reach NPM at {self._redact(self.base_url)} ({method} {path}): "
-                f"{type(exc).__name__}: {self._redact(str(exc))}"
+                f"{detail}"
             ) from None
 
     def _redact(self, detail: str, extra: list[str] | None = None) -> str:
@@ -57,16 +73,21 @@ class NPMClient:
             filter(None, [self._password, self._email, self.token, url.username, url.password, *(extra or [])]),
             key=len, reverse=True,
         ):
-            detail = detail.replace(secret, "<redacted>")
+            forms = {secret, repr(secret)[1:-1], json.dumps(secret)[1:-1]}
+            for form in sorted(forms, key=len, reverse=True):
+                detail = detail.replace(form, "<redacted>")
         return detail
 
     def _raise_api_error(
         self, method: str, path: str, resp: httpx.Response, secrets: list[str] | None = None,
+        *, sensitive: bool = False,
     ) -> None:
         detail = ""
-        if resp.content:
+        if sensitive:
+            detail = "request failed"
+        elif resp.content:
             try:
-                body = resp.json()
+                body = _omit_fields(resp.json(), _ERROR_SECRETS)
             except ValueError:
                 detail = resp.text.strip()
             else:
@@ -102,32 +123,28 @@ class NPMClient:
 
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
         payload = kwargs.get("json") or {}
-        secrets = []
-        if path.startswith("/nginx/access-lists"):
-            secrets = [item["password"] for item in payload.get("items", []) if item.get("password")]
+        write = method.upper() != "GET"
+        sensitive = write and path.startswith(("/nginx/access-lists", "/nginx/certificates"))
         if method.upper() == "POST" and path.startswith("/nginx/certificates"):
             meta = payload.get("meta", {})
-            credentials = meta.get("dns_provider_credentials")
-            if credentials:
-                secrets = [credentials, *(line.partition("=")[2].strip() for line in credentials.splitlines())]
             propagation = meta.get("propagation_seconds") or 0
             read_timeout = 3600 if path.endswith("/renew") else min(3600, max(300, propagation + 120))
             kwargs.setdefault("timeout", httpx.Timeout(30, read=read_timeout))
         if not self.token:
             self._authenticate()
-        resp = self._send(method, path, headers=self._auth_headers(), **kwargs)
+        resp = self._send(method, path, headers=self._auth_headers(), sensitive=sensitive, **kwargs)
         if resp.status_code == 401:
             self._authenticate()
-            resp = self._send(method, path, headers=self._auth_headers(), **kwargs)
+            resp = self._send(method, path, headers=self._auth_headers(), sensitive=sensitive, **kwargs)
         if resp.status_code == 401:
             raise NPMAPIError(method, path, resp.status_code, "bad credentials")
         if not resp.is_success:
             sent_token = resp.request.headers.get("Authorization", "").removeprefix("Bearer ")
-            self._raise_api_error(method, path, resp, [*secrets, sent_token])
+            self._raise_api_error(method, path, resp, [sent_token], sensitive=sensitive)
         if not resp.content:
             return None
         try:
-            return resp.json()
+            return _omit_fields(resp.json(), _CERTIFICATE_SECRETS)
         except ValueError:
             raise NPMAPIError(method, path, resp.status_code, "invalid JSON response") from None
 

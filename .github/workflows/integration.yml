@@ -15,8 +15,8 @@ jobs:
         include:
           - version: "2.12.6"
             image: jc21/nginx-proxy-manager:2.12.6@sha256:6ab097814f54b1362d5fd3c5884a01ddd5878aaae9992ffd218439180f0f92f3
-          - version: "2.16.0"
-            image: jc21/nginx-proxy-manager:2.16.0@sha256:4393e642e233e5efd5adeb7f10918d4aaea71c9ed875b94190273fc8e87f9594
+          - version: "2.17.1"
+            image: jc21/nginx-proxy-manager:2.17.1@sha256:d2af7b6fd844a03d20a4db93d0ec78391d66a87d71682ea84865bbb2493ad7de
     name: NPM ${{ matrix.version }}
     services:
       npm:

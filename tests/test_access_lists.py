@@ -107,3 +107,51 @@ def test_delete_access_list_dry_run_does_not_delete(tools, client):
     result = tools.delete_access_list(7, dry_run=True)
     assert result == {"dry_run": True, "method": "DELETE", "path": "/nginx/access-lists/7"}
     client.delete.assert_not_called()
+
+
+
+def test_concurrent_updates_do_not_restore_removed_rules():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from nginx_proxy_manager_mcp.tools.access_lists import AccessListTools
+
+    first_write = Event()
+    finish_write = Event()
+    second_started = Event()
+    second_read = Event()
+    stored = {"name": "old", "items": [], "clients": [{"address": "10.0.0.0/8", "directive": "allow"}]}
+    client = MagicMock()
+
+    def get(path):
+        if first_write.is_set():
+            second_read.set()
+        return stored.copy()
+
+    def put(path, *, json):
+        if not first_write.is_set():
+            first_write.set()
+            assert finish_write.wait(3)
+        stored.update(json)
+        return stored.copy()
+
+    client.get.side_effect = get
+    client.put.side_effect = put
+
+    def rename():
+        second_started.set()
+        AccessListTools(client).update_access_list(1, name="new")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        removing = executor.submit(AccessListTools(client).update_access_list, 1, clients=[])
+        try:
+            assert first_write.wait(3)
+            renaming = executor.submit(rename)
+            assert second_started.wait(3)
+            assert not second_read.wait(0.1)
+        finally:
+            finish_write.set()
+        removing.result()
+        renaming.result()
+
+    assert stored == {"name": "new", "items": [], "clients": []}

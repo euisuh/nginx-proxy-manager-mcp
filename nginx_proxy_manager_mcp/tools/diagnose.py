@@ -5,11 +5,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, TYPE_CHECKING, Any
 
 from pydantic import Field, StrictInt
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
     from nginx_proxy_manager_mcp.npm_client import NPMClient
 
+from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMConnectionError
 from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.proxy_hosts import ProxyHostTools
 from nginx_proxy_manager_mcp.tools.redirection_hosts import RedirectionHostTools
@@ -18,6 +22,13 @@ from nginx_proxy_manager_mcp.validation import validate_domain_names
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _parse_expiry(raw_expiry: Any) -> datetime:
+    if not isinstance(raw_expiry, str):
+        raise ValueError("expected a date string")
+    expires = datetime.fromisoformat(raw_expiry.replace("Z", "+00:00"))
+    return expires if expires.tzinfo is not None else expires.replace(tzinfo=timezone.utc)
 
 
 def _matches(domain: str, names: list[str], *, route: bool = False) -> bool:
@@ -69,14 +80,15 @@ class DiagnoseTools:
         self,
         days: Annotated[StrictInt, Field(description="Expiry window in days, from 1 to 3650; expired certificates are always included.")] = 30,
     ) -> list[dict]:
-        """List certificates expiring within the requested UTC time window, including certificates already expired, sorted by expiry. This read-only lookup also finds hosts using each certificate. Returns certificate summaries with days_left and proxy or redirection host references in used_by."""
+        """List certificates expiring within the requested UTC time window, including certificates already expired, sorted by expiry. This read-only lookup also finds hosts using each certificate. Returns certificate summaries with days_left and proxy host, redirection host, or stream references in used_by."""
         if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 3650:
             raise ValueError("days must be an integer between 1 and 3650")
         proxy_hosts = self.client.get("/nginx/proxy-hosts")
         redirection_hosts = self.client.get("/nginx/redirection-hosts")
         certificates = self.client.get("/nginx/certificates")
+        streams = self.client.get("/nginx/streams")
         used_by: dict[int, list[dict]] = defaultdict(list)
-        for host_type, hosts in (("proxy_host", proxy_hosts), ("redirection_host", redirection_hosts)):
+        for host_type, hosts in (("proxy_host", proxy_hosts), ("redirection_host", redirection_hosts), ("stream", streams)):
             for host in hosts:
                 if host.get("certificate_id"):
                     used_by[host["certificate_id"]].append({"type": host_type, "id": host["id"]})
@@ -92,11 +104,7 @@ class DiagnoseTools:
             summary = {key: cert.get(key) for key in ("id", "domain_names", "provider", "expires_on")}
             summary["used_by"] = used_by.get(cert["id"], [])
             try:
-                if not isinstance(raw_expiry, str):
-                    raise ValueError("expected a date string")
-                expires = datetime.fromisoformat(raw_expiry.replace("Z", "+00:00"))
-                if expires.tzinfo is None:
-                    expires = expires.replace(tzinfo=timezone.utc)
+                expires = _parse_expiry(raw_expiry)
             except ValueError:
                 summary.update(days_left=None, parse_error="Invalid NPM certificate expiry")
                 unknown.append(summary)
@@ -126,3 +134,28 @@ def register_diagnose_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool 
     def certificate_inventory() -> list[dict]:
         """Summarize expired certificates and certificates expiring within 30 days."""
         return tools.list_expiring_certificates()
+
+
+    @mcp.custom_route("/metrics", methods=["GET"])
+    async def certificate_metrics(request: Request) -> PlainTextResponse:
+        try:
+            certificates = await run_in_threadpool(client.get, "/nginx/certificates", timeout=5)
+        except (NPMAPIError, NPMConnectionError):
+            return PlainTextResponse("Certificate inventory unavailable\n", status_code=503)
+        if not isinstance(certificates, list):
+            return PlainTextResponse("Certificate inventory unavailable\n", status_code=503)
+        metric = "npm_certificate_expiry_timestamp_seconds"
+        lines = [
+            f"# HELP {metric} Configured certificate expiration as Unix time.",
+            f"# TYPE {metric} gauge",
+        ]
+        for certificate in certificates:
+            certificate_id = certificate.get("id")
+            if type(certificate_id) is not int or certificate_id <= 0:
+                continue
+            try:
+                expires = _parse_expiry(certificate.get("expires_on"))
+            except ValueError:
+                continue
+            lines.append(f'{metric}{{certificate_id="{certificate_id}"}} {expires.timestamp()}')
+        return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")

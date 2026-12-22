@@ -13,9 +13,6 @@ PROXY = os.environ.get("NPM_LIVE_PROXY_URL", "http://localhost:8080").rstrip("/"
 BASE = os.environ.get("NPM_LIVE_URL", "").rstrip("/")
 EMAIL, PASSWORD = "integration@example.com", "integration-pass-1234"
 
-pytestmark = pytest.mark.skipif(not BASE, reason="NPM_LIVE_URL not set")
-
-
 def wait_for_api() -> dict:
     deadline = time.time() + 180
     while time.time() < deadline:
@@ -42,11 +39,16 @@ def create_admin() -> None:
     assert resp.status_code in (200, 201), f"admin setup failed: {resp.status_code} {resp.text}"
 
 
+def prepare_admin() -> None:
+    if wait_for_api().get("setup") is False:
+        create_admin()
+
+
 @pytest.fixture(scope="module")
 def client():
-    info = wait_for_api()
-    if not info.get("setup"):
-        create_admin()
+    if not BASE:
+        pytest.skip("NPM_LIVE_URL not set")
+    prepare_admin()
     from nginx_proxy_manager_mcp.npm_client import NPMClient
 
     with pytest.MonkeyPatch.context() as env:
@@ -54,6 +56,7 @@ def client():
         env.setenv("NPM_EMAIL", EMAIL)
         env.setenv("NPM_PASSWORD", PASSWORD)
         with NPMClient() as c:
+            c._authenticate()
             yield c
 
 
@@ -163,3 +166,21 @@ def test_expiring_certificates_parse_real_npm_timestamp(client, tmp_path):
         assert expiry["expires_on"]
     finally:
         assert SSLCertTools(client).delete_certificate(cert_id) is True
+
+
+
+@pytest.mark.parametrize(("api_info", "needs_admin"), [
+    ({"version": {"major": 2, "minor": 12}}, False),
+    ({"setup": False}, True),
+    ({"setup": True}, False),
+])
+def test_prepare_admin_only_when_setup_is_explicitly_incomplete(monkeypatch, api_info, needs_admin):
+    import sys
+    from unittest.mock import Mock
+
+    module = sys.modules[__name__]
+    create = Mock()
+    monkeypatch.setattr(module, "wait_for_api", lambda: api_info)
+    monkeypatch.setattr(module, "create_admin", create)
+    prepare_admin()
+    assert create.call_count == int(needs_admin)

@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     from nginx_proxy_manager_mcp.npm_client import NPMClient
 
 from nginx_proxy_manager_mcp.tools import register_tools
-from nginx_proxy_manager_mcp.tools.payloads import update_payload
+from nginx_proxy_manager_mcp.tools.payloads import resource_update_lock, update_payload
 from nginx_proxy_manager_mcp.tools.previews import dry_run_preview
 from nginx_proxy_manager_mcp.validation import validate_access_clients, validate_access_items, validate_positive_id
 
@@ -79,27 +79,28 @@ class AccessListTools:
         validate_positive_id(id)
         if clients is not None:
             validate_access_clients(clients)
-        existing = self.client.get(f"/nginx/access-lists/{id}")
-        if "items" not in existing or "clients" not in existing:
-            existing = self.get_access_list(id)
-        existing = _redact_access_list(existing)
-        if items is not None:
-            validate_access_items(items, existing_users={item["username"] for item in existing.get("items", [])})
-        updates = {
-            k: v
-            for k, v in {
-                "name": name,
-                "satisfy_any": satisfy_any,
-                "pass_auth": pass_auth,
-                "clients": clients,
-                "items": items,
-            }.items()
-            if v is not None
-        }
-        existing = update_payload("access-lists", existing, updates)
-        if dry_run:
-            return dry_run_preview("PUT", f"/nginx/access-lists/{id}", _redact_access_list(existing))
-        return _redact_access_list(self.client.put(f"/nginx/access-lists/{id}", json=existing))
+        with resource_update_lock("access-lists", id):
+            existing = self.client.get(f"/nginx/access-lists/{id}")
+            if "items" not in existing or "clients" not in existing:
+                existing = self.get_access_list(id)
+            existing = _redact_access_list(existing)
+            if items is not None:
+                validate_access_items(items, existing_users={item["username"] for item in existing.get("items", [])})
+            updates = {
+                k: v
+                for k, v in {
+                    "name": name,
+                    "satisfy_any": satisfy_any,
+                    "pass_auth": pass_auth,
+                    "clients": clients,
+                    "items": items,
+                }.items()
+                if v is not None
+            }
+            existing = update_payload("access-lists", existing, updates)
+            if dry_run:
+                return dry_run_preview("PUT", f"/nginx/access-lists/{id}", _redact_access_list(existing))
+            return _redact_access_list(self.client.put(f"/nginx/access-lists/{id}", json=existing))
 
     def delete_access_list(self, id: Annotated[StrictInt, Field(description="ID of the access list, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> bool | dict:
         """Permanently delete an access list by ID from NPM. Use update_access_list to retain the list and change its rules; confirm the ID with list_access_lists first. Deletion cannot be undone and may affect hosts that reference the list. Returns True on success. Set dry_run=True to preview the exact request without changing NPM."""

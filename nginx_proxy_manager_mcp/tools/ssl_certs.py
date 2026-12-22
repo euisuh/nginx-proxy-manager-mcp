@@ -42,7 +42,7 @@ class SSLCertTools:
         email: Annotated[Optional[str], Field(description="Let's Encrypt account email. Required on NPM before 2.13; ignored on 2.13+, where NPM uses the NPM user's account email.")] = None,
         dns_challenge: Annotated[bool, Field(description="Use DNS-01 validation instead of HTTP-01. Required for wildcard domains; needs dns_provider and dns_provider_credentials.")] = False,
         dns_provider: Annotated[Optional[str], Field(description="Certbot DNS plugin ID known to NPM, for example cloudflare, route53 or digitalocean. Only with dns_challenge=True.")] = None,
-        dns_provider_credentials: Annotated[Optional[str], Field(description="Credentials file contents for the DNS plugin, for example 'dns_cloudflare_api_token = ...'. Only with dns_challenge=True. NPM never returns it; dry-run previews redact it.")] = None,
+        dns_provider_credentials: Annotated[Optional[str], Field(description="Credentials file contents for the DNS plugin, for example 'dns_cloudflare_api_token = ...'. Only with dns_challenge=True. The MCP server removes credentials from NPM responses and redacts them in dry-run previews.")] = None,
         propagation_seconds: Annotated[Optional[StrictInt], Field(description="Seconds to wait for DNS propagation before validation; omit for the plugin default. Only with dns_challenge=True.")] = None,
         dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
     ) -> dict:
@@ -59,7 +59,7 @@ class SSLCertTools:
         return self.client.post("/nginx/certificates", json=payload)
 
     def get_certificate(self, id: Annotated[StrictInt, Field(description="ID of the certificate, from list_certificates.")]) -> dict:
-        """Fetch one certificate by ID, including provider, domain names, expiry and meta. Use this for one certificate's details; use list_certificates to find IDs and find_host_by_domain to see which hosts use it. This is read-only; NPM never returns DNS provider credentials or private keys. Returns the NPM certificate object."""
+        """Fetch one certificate by ID, including provider, domain names, expiry and meta. Use this for one certificate's details; use list_certificates to find IDs and find_host_by_domain to see which hosts use it. This is read-only and omits DNS provider credentials and private keys. Returns the NPM certificate object."""
         validate_positive_id(id)
         return self.client.get(f"/nginx/certificates/{id}")
 

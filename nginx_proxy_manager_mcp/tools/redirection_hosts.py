@@ -9,9 +9,10 @@ if TYPE_CHECKING:
 
 from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.filters import filter_items
-from nginx_proxy_manager_mcp.tools.payloads import update_payload
+from nginx_proxy_manager_mcp.tools.payloads import resource_update_lock, update_payload
 from nginx_proxy_manager_mcp.tools.previews import dry_run_preview
 from nginx_proxy_manager_mcp.validation import (
+    validate_advanced_config,
     validate_domain_names,
     validate_forward_scheme,
     validate_host,
@@ -70,6 +71,7 @@ class RedirectionHostTools:
         hsts_subdomains: Annotated[bool, Field(description="Include subdomains in the HSTS policy.")] = False,
     ) -> dict:
         """Create a host that redirects requests for domains to a destination using the selected HTTP status. Use this for URL redirection; use create_proxy_host to forward requests to an upstream server. NPM stores the redirect configuration; an attached certificate ID is referenced without requesting a certificate. Returns the created host object with its ID and redirect settings. Set dry_run=True to preview the exact request without changing NPM."""
+        validate_advanced_config(advanced_config)
         validate_domain_names(domain_names)
         validate_host(forward_domain_name, "forward_domain_name")
         validate_redirect_code(forward_http_code)
@@ -112,6 +114,7 @@ class RedirectionHostTools:
         hsts_subdomains: Annotated[Optional[bool], Field(description="Include subdomains in the HSTS policy. Omit to keep the current value.")] = None,
     ) -> dict:
         """Update writable settings on an existing redirection host by ID. Use this to change domains, destination, or redirect behavior; use enable_redirection_host or disable_redirection_host for status only. NPM receives the merged writable fields. Returns the updated host object with its redirect settings. Set dry_run=True to preview the exact request without changing NPM."""
+        validate_advanced_config(advanced_config)
         validate_positive_id(id)
         if domain_names is not None:
             validate_domain_names(domain_names)
@@ -122,29 +125,30 @@ class RedirectionHostTools:
         if forward_scheme is not None:
             validate_forward_scheme(forward_scheme)
         validate_optional_positive_id(certificate_id or None, "certificate_id")  # 0 detaches
-        existing = self.client.get(f"/nginx/redirection-hosts/{id}")
-        updates = {
-            k: v
-            for k, v in {
-                "domain_names": domain_names,
-                "forward_domain_name": forward_domain_name,
-                "forward_http_code": forward_http_code,
-                "forward_scheme": forward_scheme,
-                "preserve_path": preserve_path,
-                "ssl_forced": ssl_forced,
-                "certificate_id": certificate_id,
-                "block_exploits": block_exploits,
-                "advanced_config": advanced_config,
-                "http2_support": http2_support,
-                "hsts_enabled": hsts_enabled,
-                "hsts_subdomains": hsts_subdomains,
-            }.items()
-            if v is not None
-        }
-        existing = update_payload("redirection-hosts", existing, updates)
-        if dry_run:
-            return dry_run_preview("PUT", f"/nginx/redirection-hosts/{id}", existing)
-        return self.client.put(f"/nginx/redirection-hosts/{id}", json=existing)
+        with resource_update_lock("redirection-hosts", id):
+            existing = self.client.get(f"/nginx/redirection-hosts/{id}")
+            updates = {
+                k: v
+                for k, v in {
+                    "domain_names": domain_names,
+                    "forward_domain_name": forward_domain_name,
+                    "forward_http_code": forward_http_code,
+                    "forward_scheme": forward_scheme,
+                    "preserve_path": preserve_path,
+                    "ssl_forced": ssl_forced,
+                    "certificate_id": certificate_id,
+                    "block_exploits": block_exploits,
+                    "advanced_config": advanced_config,
+                    "http2_support": http2_support,
+                    "hsts_enabled": hsts_enabled,
+                    "hsts_subdomains": hsts_subdomains,
+                }.items()
+                if v is not None
+            }
+            existing = update_payload("redirection-hosts", existing, updates)
+            if dry_run:
+                return dry_run_preview("PUT", f"/nginx/redirection-hosts/{id}", existing)
+            return self.client.put(f"/nginx/redirection-hosts/{id}", json=existing)
 
     def delete_redirection_host(self, id: Annotated[StrictInt, Field(description="ID of the redirection host, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> bool | dict:
         """Permanently delete a redirection host by ID, removing its redirect configuration from NPM. Use disable_redirection_host to retain it while stopping redirects; list_redirection_hosts helps verify the ID. Deletion cannot be undone and applies the NPM configuration change. Returns True on success. Set dry_run=True to preview the exact request without changing NPM."""

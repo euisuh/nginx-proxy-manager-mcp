@@ -11,10 +11,11 @@ if TYPE_CHECKING:
 from nginx_proxy_manager_mcp.npm_client import NPMTimeoutError, NPMConnectionError, NPMAPIError
 from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.filters import filter_items
-from nginx_proxy_manager_mcp.tools.payloads import letsencrypt_payload, update_payload
+from nginx_proxy_manager_mcp.tools.payloads import letsencrypt_payload, resource_update_lock, update_payload
 from nginx_proxy_manager_mcp.tools.previews import dry_run_preview
 from nginx_proxy_manager_mcp.tools.ssl_certs import SSLCertTools
 from nginx_proxy_manager_mcp.validation import (
+    validate_advanced_config,
     validate_domain_names,
     validate_email,
     validate_forward_scheme,
@@ -81,6 +82,7 @@ class ProxyHostTools:
         """Create a proxy host that routes the supplied domains to an HTTP or HTTPS upstream. Use this when configuring proxying without requesting a certificate; use create_proxy_host_with_letsencrypt to request one and force HTTPS. NPM stores the host configuration and applies it through its normal config handling. Returns the created host object with its ID, domains, and forwarding settings. Set dry_run=True to preview the exact request without changing NPM."""
         if locations is not None:
             validate_proxy_locations(locations)
+        validate_advanced_config(advanced_config, locations)
         validate_domain_names(domain_names)
         validate_forward_scheme(forward_scheme)
         validate_host(forward_host, "forward_host")
@@ -244,6 +246,7 @@ class ProxyHostTools:
         """Update writable settings on an existing proxy host by ID. Use this to change routing or options; use enable_proxy_host or disable_proxy_host for status only. NPM receives the merged writable host fields, without requesting a certificate. Returns the updated host object with its ID and current settings. Set dry_run=True to preview the exact request without changing NPM."""
         if locations is not None:
             validate_proxy_locations(locations)
+        validate_advanced_config(advanced_config, locations)
         validate_positive_id(id)
         if domain_names is not None:
             validate_domain_names(domain_names)
@@ -255,32 +258,33 @@ class ProxyHostTools:
             validate_port(forward_port, "forward_port")
         validate_optional_positive_id(certificate_id or None, "certificate_id")  # 0 detaches
         validate_optional_positive_id(access_list_id or None, "access_list_id")  # 0 detaches
-        existing = self.client.get(f"/nginx/proxy-hosts/{id}")
-        updates = {
-            k: v
-            for k, v in {
-                "domain_names": domain_names,
-                "forward_scheme": forward_scheme,
-                "forward_host": forward_host,
-                "forward_port": forward_port,
-                "ssl_forced": ssl_forced,
-                "certificate_id": certificate_id,
-                "access_list_id": access_list_id,
-                "block_exploits": block_exploits,
-                "caching_enabled": caching_enabled,
-                "allow_websocket_upgrade": allow_websocket_upgrade,
-                "advanced_config": advanced_config,
-                "http2_support": http2_support,
-                "hsts_enabled": hsts_enabled,
-                "hsts_subdomains": hsts_subdomains,
-                "locations": locations,
-            }.items()
-            if v is not None
-        }
-        existing = update_payload("proxy-hosts", existing, updates)
-        if dry_run:
-            return dry_run_preview("PUT", f"/nginx/proxy-hosts/{id}", existing)
-        return self.client.put(f"/nginx/proxy-hosts/{id}", json=existing)
+        with resource_update_lock("proxy-hosts", id):
+            existing = self.client.get(f"/nginx/proxy-hosts/{id}")
+            updates = {
+                k: v
+                for k, v in {
+                    "domain_names": domain_names,
+                    "forward_scheme": forward_scheme,
+                    "forward_host": forward_host,
+                    "forward_port": forward_port,
+                    "ssl_forced": ssl_forced,
+                    "certificate_id": certificate_id,
+                    "access_list_id": access_list_id,
+                    "block_exploits": block_exploits,
+                    "caching_enabled": caching_enabled,
+                    "allow_websocket_upgrade": allow_websocket_upgrade,
+                    "advanced_config": advanced_config,
+                    "http2_support": http2_support,
+                    "hsts_enabled": hsts_enabled,
+                    "hsts_subdomains": hsts_subdomains,
+                    "locations": locations,
+                }.items()
+                if v is not None
+            }
+            existing = update_payload("proxy-hosts", existing, updates)
+            if dry_run:
+                return dry_run_preview("PUT", f"/nginx/proxy-hosts/{id}", existing)
+            return self.client.put(f"/nginx/proxy-hosts/{id}", json=existing)
 
     def delete_proxy_host(self, id: Annotated[StrictInt, Field(description="ID of the proxy host, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> bool | dict:
         """Permanently delete a proxy host by ID, removing its configured domain routing from NPM. Use disable_proxy_host to stop routing while keeping the host; list_proxy_hosts helps confirm the ID. Deletion cannot be undone and NPM applies the configuration change. Returns True on success. Set dry_run=True to preview the exact request without changing NPM."""
@@ -294,14 +298,16 @@ class ProxyHostTools:
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("POST", f"/nginx/proxy-hosts/{id}/enable")
-        return self.client.post(f"/nginx/proxy-hosts/{id}/enable")
+        with resource_update_lock("proxy-hosts", id):
+            return self.client.post(f"/nginx/proxy-hosts/{id}/enable")
 
     def disable_proxy_host(self, id: Annotated[StrictInt, Field(description="ID of the proxy host, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
         """Disable a proxy host by ID while retaining its configuration. Use delete_proxy_host to remove it; use list_proxy_hosts to check its current status. This changes NPM host state and stops that host from serving traffic. Returns the updated host object. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("POST", f"/nginx/proxy-hosts/{id}/disable")
-        return self.client.post(f"/nginx/proxy-hosts/{id}/disable")
+        with resource_update_lock("proxy-hosts", id):
+            return self.client.post(f"/nginx/proxy-hosts/{id}/disable")
 
 
 def register_proxy_host_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool = False) -> None:

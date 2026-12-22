@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 from collections.abc import Iterable
 
@@ -157,3 +158,10 @@ def validate_proxy_locations(locations: list[dict]) -> None:
         validate_port(location["forward_port"], "location forward_port")
         if not isinstance(location.get("advanced_config", ""), str):
             raise ValueError("location advanced_config must be a string")
+
+
+def validate_advanced_config(config: str | None, locations: list[dict] | None = None) -> None:
+    if (config or any(location.get("advanced_config") for location in locations or [])) and (
+        os.environ.get("NPM_ALLOW_ADVANCED_CONFIG", "").lower() != "true"
+    ):
+        raise ValueError("advanced_config requires NPM_ALLOW_ADVANCED_CONFIG=true")

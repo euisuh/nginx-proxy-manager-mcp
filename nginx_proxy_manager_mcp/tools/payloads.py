@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from threading import Lock
 from typing import Any
+from weakref import WeakValueDictionary
 
 
 # NPM backend/schema/paths/nginx/{proxy-hosts,redirection-hosts}/hostID/put.json,
@@ -30,6 +32,20 @@ ACCESS_ENTRY_FIELDS = {
     "items": {"username", "password"},
     "clients": {"address", "directive"},
 }
+
+
+_update_locks: WeakValueDictionary[tuple[str, int], Any] = WeakValueDictionary()
+_update_locks_guard = Lock()
+
+
+def resource_update_lock(resource: str, resource_id: int) -> Any:
+    """Share a lock for the lifetime of overlapping updates to the same resource."""
+    key = (resource, resource_id)
+    with _update_locks_guard:
+        lock = _update_locks.get(key)
+        if lock is None:
+            lock = _update_locks[key] = Lock()
+        return lock
 
 
 def update_payload(

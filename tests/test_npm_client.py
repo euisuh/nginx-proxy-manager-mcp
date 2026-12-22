@@ -1,6 +1,8 @@
 import pytest
 import respx
 import httpx
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMClient, NPMConnectionError
 
 
@@ -46,6 +48,29 @@ def test_reauth_on_401():
     result = client.get("/nginx/proxy-hosts")
     assert result == [{"id": 1}]
     assert call_count == 2
+
+
+def test_concurrent_401s_refresh_once(monkeypatch):
+    expired_requests = Barrier(2, timeout=5)
+    auth_requests = []
+
+    def respond(request):
+        if request.url.path == "/api/tokens":
+            auth_requests.append(request)
+            return httpx.Response(200, json={"token": "new-token"})
+        if request.headers["Authorization"] == "Bearer expired":
+            expired_requests.wait()
+            return httpx.Response(401)
+        assert request.headers["Authorization"] == "Bearer new-token"
+        return httpx.Response(200, json=[])
+
+    with NPMClient() as client, httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        monkeypatch.setattr(client._http, "request", http.request)
+        client.token = "expired"
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            requests = [workers.submit(client.get, "/nginx/proxy-hosts") for _ in range(2)]
+            assert [request.result() for request in requests] == [[], []]
+    assert len(auth_requests) == 1
 
 
 @respx.mock
@@ -196,3 +221,66 @@ def test_empty_success_body_returns_none():
         return_value=httpx.Response(200)
     )
     assert NPMClient().post("/nginx/proxy-hosts/1/enable") is None
+
+
+@respx.mock
+def test_certificate_requests_get_a_longer_read_timeout():
+    respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt"})
+    create = respx.post("http://npm.test/api/nginx/certificates").respond(201, json={"id": 1})
+    renew = respx.post("http://npm.test/api/nginx/certificates/1/renew").respond(200, json={"id": 1})
+    client = NPMClient()
+    client.post("/nginx/certificates", json={"meta": {"propagation_seconds": 600}})
+    client.post("/nginx/certificates/1/renew")
+    assert create.calls.last.request.extensions["timeout"]["read"] == 720
+    assert renew.calls.last.request.extensions["timeout"]["read"] >= 300
+    assert renew.calls.last.request.extensions["timeout"]["connect"] == 30
+
+
+@respx.mock
+def test_error_redacts_known_credentials_and_caps_detail():
+    respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt-sentinel"})
+    respx.get("http://npm.test/api/nginx/proxy-hosts").respond(
+        500, text="http://user:pass@npm.test testpass jwt-sentinel " + "x" * 1000,
+    )
+    with pytest.raises(NPMAPIError) as exc:
+        NPMClient().get("/nginx/proxy-hosts")
+    assert len(exc.value.detail) == 512
+    assert "http://npm.test" in exc.value.detail
+    for secret in ("user:pass", "testpass", "jwt-sentinel"):
+        assert secret not in str(exc.value)
+
+
+@respx.mock
+def test_login_failure_omits_upstream_response_body():
+    respx.post("http://npm.test/api/tokens").respond(401, text="testpass upstream-sensitive")
+    with pytest.raises(NPMAPIError, match="bad credentials") as exc:
+        NPMClient().get("/nginx/streams")
+    assert "testpass" not in str(exc.value)
+    assert "upstream-sensitive" not in str(exc.value)
+
+
+
+@respx.mock
+def test_structured_error_omits_sensitive_fields_before_stringification():
+    respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt"})
+    respx.get("http://npm.test/api/nginx/proxy-hosts").respond(
+        400, json={"error": {"context": [{"password": r"secret\with-escapes", "field": "name"}]}},
+    )
+    with pytest.raises(NPMAPIError) as exc:
+        NPMClient().get("/nginx/proxy-hosts")
+    assert exc.value.detail == "{'context': [{'field': 'name'}]}"
+
+
+@pytest.mark.parametrize("path, payload", [
+    ("/nginx/access-lists", {"items": [{"password": r"secret\with-escapes"}]}),
+    ("/nginx/certificates", {"meta": {"dns_provider_credentials": r"secret\with-escapes"}}),
+])
+@respx.mock
+def test_credential_writes_suppress_upstream_error_bodies(path, payload):
+    respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt"})
+    respx.post(f"http://npm.test/api{path}").respond(
+        400, json={"error": {"arbitrary_field": payload}},
+    )
+    with pytest.raises(NPMAPIError, match="HTTP 400: request failed") as exc:
+        NPMClient().post(path, json=payload)
+    assert "with-escapes" not in str(exc.value)

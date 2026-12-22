@@ -12,8 +12,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - run: pip install ruff
@@ -21,45 +21,47 @@ jobs:
       - run: pip install -e . mypy
       - run: mypy
       - name: Validate compose file
-        run: docker compose config --quiet
+        env:
+          NPM_EMAIL: integration@example.com
+          NPM_PASSWORD: placeholder
+          NPM_READ_ONLY: 'true'
+        run: |
+          docker compose --env-file /dev/null config --quiet
+          docker compose --env-file /dev/null config --format json | python -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          assert services["nginx-proxy-manager-mcp"]["environment"]["NPM_READ_ONLY"] == "true"
+          assert any(str(p["published"]) == "81" and p["host_ip"] == "127.0.0.1" for p in services["app"]["ports"])
+          '
+          python -c 'from pathlib import Path; fence = chr(96) * 3; print(Path("README.md").read_text().split(fence + "yaml", 1)[1].split(fence, 1)[0])' |
+            docker compose --env-file /dev/null -f - config --format json |
+            python -c 'import json, sys; assert json.load(sys.stdin)["services"]["nginx-proxy-manager-mcp"]["environment"]["NPM_READ_ONLY"] == "true"'
 
   test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13']
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - run: pip install -e . -r requirements-dev.txt
       - run: pytest -q
 
-  # Real NPM container. Not required while its flakiness is unknown.
-  integration:
+  minimum-dependencies:
     runs-on: ubuntu-latest
-    continue-on-error: true
-    services:
-      npm:
-        image: jc21/nginx-proxy-manager:2.16.0
-        ports:
-          - 8181:81
-        env:
-          DISABLE_IPV6: "true"
-        # the image refuses to start unless these paths are mounted
-        volumes:
-          - npm-data:/data
-          - npm-letsencrypt:/etc/letsencrypt
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: '3.12'
+          python-version: '3.10'
           cache: pip
-      - run: pip install -e . -r requirements-dev.txt
-      - run: pytest -q tests/integration
-        env:
-          NPM_LIVE_URL: http://localhost:8181
+      - run: pip install -e . -r requirements-dev.txt fastmcp==3.2.4 httpx==0.28.1
+      - run: pytest -q
+
+  integration:
+    uses: ./.github/workflows/integration.yml

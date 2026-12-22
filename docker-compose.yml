@@ -1,11 +1,11 @@
 services:
   app:
-    image: 'jc21/nginx-proxy-manager:latest'
+    image: 'jc21/nginx-proxy-manager:2.17.1@sha256:d2af7b6fd844a03d20a4db93d0ec78391d66a87d71682ea84865bbb2493ad7de'
     restart: unless-stopped
     ports:
       - '80:80'    # Public HTTP Port
       - '443:443'  # Public HTTPS Port
-      - '81:81'   # Admin Web Port
+      - '127.0.0.1:81:81'   # Admin Web Port
     volumes:
       - ./data:/data
       - ./letsencrypt:/etc/letsencrypt
@@ -17,10 +17,16 @@ services:
       NPM_URL: http://app:81
       NPM_EMAIL: ${NPM_EMAIL}
       NPM_PASSWORD: ${NPM_PASSWORD}
-      MCP_TRANSPORT: sse
+      MCP_TRANSPORT: http
       MCP_HOST: 0.0.0.0
       MCP_PORT: 8000
+      NPM_ALLOW_ADVANCED_CONFIG: ${NPM_ALLOW_ADVANCED_CONFIG:-false}
+      NPM_READ_ONLY: ${NPM_READ_ONLY:-false}
+      NPM_TLS_PROBE_HOST: ${NPM_TLS_PROBE_HOST:-}
+      MCP_ALLOW_UNAUTHENTICATED: ${MCP_ALLOW_UNAUTHENTICATED:-false}
       MCP_BEARER_TOKEN: ${MCP_BEARER_TOKEN:-}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
     depends_on:
       - app
     ports:

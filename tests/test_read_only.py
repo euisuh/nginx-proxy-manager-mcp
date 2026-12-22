@@ -32,12 +32,13 @@ def tool_names(mcp):
 
 
 @pytest.mark.parametrize("value, enabled", [
-    ("1", True), ("true", True), ("YES", True), ("TrUe", True),
-    ("0", False), (None, False), ("false", False), ("", False), ("other", False),
+    ("1", True), ("true", True), ("YES", True), ("TrUe", True), (" true \t", True),
+    ("0", False), (None, False), ("false", False), (" no ", False),
+    ("", None), ("other", None), (" \t", None),
 ])
 def test_build_server_reads_env(monkeypatch, capsys, value, enabled):
     mcp = FastMCP("read-only-env-test")
-    monkeypatch.setattr(server, "mcp", mcp)
+    monkeypatch.setattr(server, "FastMCP", lambda name: mcp)
     monkeypatch.setattr(server, "NPMClient", object)
     for name in ("NPM_URL", "NPM_EMAIL", "NPM_PASSWORD"):
         monkeypatch.setenv(name, "test")
@@ -45,6 +46,14 @@ def test_build_server_reads_env(monkeypatch, capsys, value, enabled):
         monkeypatch.delenv("NPM_READ_ONLY", raising=False)
     else:
         monkeypatch.setenv("NPM_READ_ONLY", value)
+
+    if enabled is None:
+        with pytest.raises(SystemExit) as exc:
+            server.build_server()
+        assert exc.value.code == 1
+        assert "NPM_READ_ONLY" in capsys.readouterr().err
+        assert not tool_names(mcp)
+        return
 
     assert server.build_server() is mcp
     names = tool_names(mcp)
@@ -79,3 +88,14 @@ def test_two_argument_registration_unchanged(register):
     register(default_mcp, object())
     register(explicit_mcp, object(), read_only=False)
     assert tool_names(default_mcp) == tool_names(explicit_mcp)
+
+
+def test_builds_keep_independent_tool_registries(monkeypatch):
+    monkeypatch.delenv("NPM_READ_ONLY", raising=False)
+    writable = server.build_server(object())
+    monkeypatch.setenv("NPM_READ_ONLY", "true")
+    readonly = server.build_server(object())
+
+    assert writable is not readonly
+    assert MUTATING_NAMES <= tool_names(writable)
+    assert tool_names(readonly).isdisjoint(MUTATING_NAMES)

@@ -49,3 +49,46 @@ def test_get_host_uses_env_value(monkeypatch):
     monkeypatch.setenv("MCP_HOST", "0.0.0.0")
     from nginx_proxy_manager_mcp.server import get_host
     assert get_host() == "0.0.0.0"
+
+
+@pytest.mark.parametrize("transport", ["http", "streamable-http"])
+def test_streamable_http_transport(monkeypatch, transport):
+    from nginx_proxy_manager_mcp.server import get_transport
+
+    monkeypatch.setenv("MCP_TRANSPORT", transport)
+    assert get_transport() == "http"
+
+
+def test_non_loopback_requires_a_token_or_opt_in(monkeypatch):
+    from nginx_proxy_manager_mcp.server import validate_http_bind
+
+    monkeypatch.delenv("MCP_BEARER_TOKEN", raising=False)
+    monkeypatch.delenv("MCP_ALLOW_UNAUTHENTICATED", raising=False)
+    validate_http_bind("::1")
+    with pytest.raises(SystemExit):
+        validate_http_bind("0.0.0.0")
+    monkeypatch.setenv("MCP_ALLOW_UNAUTHENTICATED", "true")
+    validate_http_bind("0.0.0.0")
+
+
+def test_streamable_http_endpoint_enforces_bearer_auth(monkeypatch):
+    from fastmcp import FastMCP
+    from starlette.testclient import TestClient
+
+    from nginx_proxy_manager_mcp.server import get_http_middleware
+
+    monkeypatch.setenv("MCP_BEARER_TOKEN", "test-token")
+    app = FastMCP("test").http_app(transport="http", middleware=get_http_middleware("127.0.0.1", 8000), json_response=True)
+    initialize = {
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}},
+    }
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        assert client.post("/mcp", json=initialize, headers={"Origin": "https://unlisted.example"}).status_code == 403
+        assert client.get("/healthz").status_code == 200
+        assert client.post("/mcp", json=initialize).status_code == 401
+        response = client.post("/mcp", json=initialize, headers={
+            "Authorization": "Bearer test-token", "Accept": "application/json, text/event-stream",
+        })
+        assert response.status_code == 200
+        assert response.json()["result"]["serverInfo"]["name"] == "test"

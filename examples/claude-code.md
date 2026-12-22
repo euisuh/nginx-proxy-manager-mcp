@@ -1,15 +1,15 @@
 # Claude Code examples
 
-## SSE sidecar
+## Streamable HTTP sidecar
 
 ```bash
-claude mcp add --transport sse nginx-proxy-manager http://localhost:8000/sse
+claude mcp add --transport http nginx-proxy-manager http://localhost:8000/mcp
 ```
 
 If `MCP_BEARER_TOKEN` is set, add the header:
 
 ```bash
-claude mcp add --transport sse nginx-proxy-manager http://localhost:8000/sse \
+claude mcp add --transport http nginx-proxy-manager http://localhost:8000/mcp \
   -H "Authorization: Bearer YOUR_TOKEN"
 ```
 

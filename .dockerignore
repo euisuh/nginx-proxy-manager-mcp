@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!requirements-runtime.txt
+!pyproject.toml
+!README.md
+!LICENSE
+!nginx_proxy_manager_mcp/
+!nginx_proxy_manager_mcp/**
+**/__pycache__/
+**/.env*

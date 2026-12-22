@@ -84,3 +84,149 @@ def test_validation_error_sends_nothing(npm):
 def test_read_only_mode_hides_mutating_tools(npm):
     with pytest.raises(ToolError):
         call("delete_certificate", {"id": 1}, read_only=True)
+
+
+@pytest.mark.parametrize(("tool", "args", "method", "path"), [
+    ("delete_proxy_host", {"id": True}, "DELETE", "proxy-hosts/1"),
+    ("update_proxy_host", {"id": 1, "access_list_id": False}, "GET", "proxy-hosts/1"),
+    ("create_stream", {"incoming_port": True, "forwarding_host": "app", "forwarding_port": 80}, "POST", "streams"),
+])
+def test_boolean_integer_arguments_rejected(npm, tool, args, method, path):
+    route = npm.request(method, f"{NPM}/nginx/{path}")
+    with pytest.raises(ToolError, match="valid integer"):
+        call(tool, args)
+    assert not route.called
+
+
+def test_access_list_merge_keeps_passwords_private(npm):
+    import json
+
+    path = f"{NPM}/nginx/access-lists/3"
+    stored = {"id": 3, "items": [{"username": "alice", "password": "", "hint": "a***"}], "clients": []}
+    npm.get(path, params={"expand": "items,clients"}).respond(200, json=stored)
+    npm.get(path).respond(200, json={"id": 3})
+    items = [{"username": "alice", "password": ""}, {"username": "bob", "password": "sentinel-password"}]
+    update = npm.put(path).respond(200, json={**stored, "items": [*stored["items"], items[1]]})
+
+    preview = call("update_access_list", {"id": 3, "items": items, "dry_run": True}).data
+    assert "sentinel-password" not in str(preview)
+    assert not update.called
+    result = call("update_access_list", {"id": 3, "items": items}).data
+    assert json.loads(update.calls.last.request.content)["items"] == items
+    assert result["items"] == [{"username": "alice", "password": ""}, {"username": "bob", "password": ""}]
+
+
+def test_blank_password_requires_existing_username(npm):
+    path = f"{NPM}/nginx/access-lists/3"
+    npm.get(path).respond(200, json={"id": 3, "items": [], "clients": []})
+    update = npm.put(path)
+    with pytest.raises(ToolError, match="password must be a non-empty string"):
+        call("update_access_list", {"id": 3, "items": [{"username": "new", "password": ""}]})
+    assert not update.called
+
+
+def test_create_access_list_redacts_preview_and_response(npm):
+    item = {"username": "alice", "password": "sentinel-password"}
+    inputs = {"name": "private", "items": [item]}
+    post = npm.post(f"{NPM}/nginx/access-lists").respond(
+        201, json={"id": 3, "items": [{**item, "hint": "s****"}]},
+    )
+    preview = call("create_access_list", {**inputs, "dry_run": True}).data
+    assert preview["json"]["items"] == [{"username": "alice", "password": ""}]
+    assert not post.called
+    result = call("create_access_list", inputs).data
+    assert b"sentinel-password" in post.calls.last.request.content
+    assert result["items"] == [{"username": "alice", "password": ""}]
+
+
+def test_certificate_timeout_recovers_matching_record(npm):
+    from datetime import datetime, timezone
+
+    post = npm.post(f"{NPM}/nginx/certificates").mock(side_effect=httpx.ReadTimeout("slow ACME"))
+    cert = {
+        "id": 9, "provider": "letsencrypt", "domain_names": ["a.example.com"],
+        "created_on": datetime.now(timezone.utc).isoformat(),
+    }
+    npm.get(f"{NPM}/nginx/certificates").respond(200, json=[cert, {
+        **cert, "id": 8, "created_on": "2020-01-01 00:00:00",
+    }])
+    proxy = npm.post(f"{NPM}/nginx/proxy-hosts")
+    result = call("create_proxy_host_with_letsencrypt", {
+        "domain_names": ["a.example.com"], "forward_scheme": "http",
+        "forward_host": "app", "forward_port": 80,
+    }).data
+    assert result["failed_step"] == "create_certificate"
+    assert result["created_certificate"] == cert
+    assert "check list_certificates before retrying" in result["error"]
+    assert post.calls.last.request.extensions["timeout"]["read"] == 300
+    assert not proxy.called
+
+
+@pytest.mark.parametrize(("status", "payload"), [(302, None), (200, {}), (200, {"id": True})])
+def test_combined_proxy_creation_requires_valid_id(npm, status, payload):
+    npm.post(f"{NPM}/nginx/certificates").respond(201, json={"id": 9})
+    npm.post(f"{NPM}/nginx/proxy-hosts").mock(return_value=httpx.Response(status, json=payload))
+    result = call("create_proxy_host_with_letsencrypt", {
+        "domain_names": ["a.example.com"], "forward_scheme": "http",
+        "forward_host": "app", "forward_port": 80,
+    }).data
+    assert result["ok"] is False
+    assert result["failed_step"] == "create_proxy_host"
+    assert result["created_certificate"]["id"] == 9
+
+
+@pytest.mark.parametrize("kind", ["proxy", "redirection"])
+def test_advanced_host_settings_on_create_and_update(npm, kind):
+    import json
+
+    path = f"{NPM}/nginx/{kind}-hosts"
+    fields = {"advanced_config": "# custom", "http2_support": True, "hsts_enabled": True, "hsts_subdomains": True}
+    args = {"domain_names": ["a.example.com"]}
+    if kind == "proxy":
+        args.update(forward_host="app", forward_port=80, forward_scheme="http")
+        fields["locations"] = [{"path": "/api", "forward_scheme": "http", "forward_host": "app", "forward_port": 8080}]
+    else:
+        args["forward_domain_name"] = "example.com"
+    post = npm.post(path).respond(201, json={"id": 1})
+    call(f"create_{kind}_host", {**args, **fields})
+    payload = json.loads(post.calls.last.request.content)
+    assert all(payload[key] == value for key, value in fields.items())
+    npm.get(f"{path}/1").respond(200, json={**args, **fields, "id": 1})
+    put = npm.put(f"{path}/1").respond(200, json={"id": 1})
+    changes = {"advanced_config": "", "http2_support": False}
+    if kind == "proxy":
+        changes["locations"] = []
+    call(f"update_{kind}_host", {"id": 1, **changes})
+    payload = json.loads(put.calls.last.request.content)
+    assert all(payload[key] == value for key, value in {**fields, **changes}.items())
+
+
+def test_location_rejects_boolean_port(npm):
+    route = npm.post(f"{NPM}/nginx/proxy-hosts")
+    with pytest.raises(ToolError, match="location forward_port"):
+        call("create_proxy_host", {
+            "domain_names": ["a.example.com"], "forward_scheme": "http", "forward_host": "app", "forward_port": 80,
+            "locations": [{"path": "/api", "forward_scheme": "http", "forward_host": "app", "forward_port": True}],
+        })
+    assert not route.called
+
+
+def test_audit_resources_available_in_read_only_mode(npm):
+    import json
+
+    npm.get(f"{NPM}/nginx/proxy-hosts").respond(200, json=[{"id": 1, "advanced_config": "private"}])
+    npm.get(f"{NPM}/nginx/redirection-hosts").respond(200, json=[])
+    npm.get(f"{NPM}/nginx/certificates").respond(200, json=[
+        {"id": 2, "domain_names": ["test.example.com"], "expires_on": "2020-01-01 00:00:00"},
+    ])
+    mcp = FastMCP("read-only")
+    register_all(mcp, NPMClient(), read_only=True)
+
+    async def run():
+        async with Client(mcp) as client:
+            hosts = await client.read_resource("npm://hosts")
+            certs = await client.read_resource("npm://certs/expiring")
+            assert json.loads(hosts[0].text) == {"proxy_hosts": [{"id": 1}], "redirection_hosts": []}
+            assert json.loads(certs[0].text)[0]["id"] == 2
+
+    asyncio.run(run())

@@ -149,3 +149,20 @@ def test_wildcard_matches_one_label_only():
     assert _matches("a.example.com", ["*.example.com"])
     assert not _matches("a.b.example.com", ["*.example.com"])
     assert not _matches("example.com", ["*.example.com"])
+
+
+def test_expiring_certificates_keeps_malformed_timestamps(tools, data):
+    bad = {"id": 99, "domain_names": ["broken.example.com"], "expires_on": "malformed"}
+    data["/nginx/certificates"].append(bad)
+    result = tools.list_expiring_certificates()
+    assert result[0]["id"] != bad["id"]
+    assert result[-1]["id"] == bad["id"]
+    assert result[-1]["days_left"] is None
+    assert result[-1]["parse_error"]
+
+
+def test_routing_wildcard_can_cover_multiple_labels():
+    from nginx_proxy_manager_mcp.tools.diagnose import _matches
+
+    assert _matches("a.b.example.com", ["*.example.com"], route=True)
+    assert not _matches("a.b.example.com", ["*.example.com"])

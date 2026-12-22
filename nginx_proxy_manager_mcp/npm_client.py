@@ -1,4 +1,5 @@
 import os
+import re
 from typing import Any
 
 import httpx
@@ -16,7 +17,11 @@ class NPMAPIError(RuntimeError):
 
 
 class NPMConnectionError(RuntimeError):
-    """NPM could not be reached (DNS, refused connection, timeout, TLS)."""
+    """NPM could not be reached (DNS, refused connection, TLS)."""
+
+
+class NPMTimeoutError(NPMConnectionError):
+    """NPM did not respond within the request timeout."""
 
 
 class NPMClient:
@@ -29,16 +34,35 @@ class NPMClient:
         self._http = httpx.Client(timeout=30)
 
     def _send(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        method = method.upper()
         try:
             return self._http.request(method, f"{self.base_url}/api{path}", **kwargs)
+        except httpx.TimeoutException:
+            advice = ""
+            if method != "GET" and path != "/tokens":
+                advice = "; request may have completed"
+                if method == "POST" and path.startswith("/nginx/certificates"):
+                    advice += "; check list_certificates before retrying"
+            raise NPMTimeoutError(f"NPM timed out ({method} {path}){advice}") from None
         except httpx.RequestError as exc:
-            # httpx messages carry the URL only, never request headers or bodies.
             raise NPMConnectionError(
-                f"Cannot reach NPM at {self.base_url} ({method.upper()} {path}): "
-                f"{type(exc).__name__}: {exc}"
-            ) from exc
+                f"Cannot reach NPM at {self._redact(self.base_url)} ({method} {path}): "
+                f"{type(exc).__name__}: {self._redact(str(exc))}"
+            ) from None
 
-    def _raise_api_error(self, method: str, path: str, resp: httpx.Response) -> None:
+    def _redact(self, detail: str, extra: list[str] | None = None) -> str:
+        detail = re.sub(r"(https?://)[^/\s@]+@", r"\1", detail, flags=re.IGNORECASE)
+        url = httpx.URL(self.base_url)
+        for secret in sorted(
+            filter(None, [self._password, self._email, self.token, url.username, url.password, *(extra or [])]),
+            key=len, reverse=True,
+        ):
+            detail = detail.replace(secret, "<redacted>")
+        return detail
+
+    def _raise_api_error(
+        self, method: str, path: str, resp: httpx.Response, secrets: list[str] | None = None,
+    ) -> None:
         detail = ""
         if resp.content:
             try:
@@ -56,37 +80,62 @@ class NPMClient:
                     detail = str(body)
         if not detail:
             detail = resp.reason_phrase or "request failed"
-        raise NPMAPIError(method, path, resp.status_code, detail)
+        raise NPMAPIError(method, path, resp.status_code, self._redact(detail, secrets)[:512])
 
     def _authenticate(self) -> None:
         resp = self._send(
             "POST", "/tokens", json={"identity": self._email, "secret": self._password},
         )
-        if resp.is_error:
-            self._raise_api_error("POST", "/tokens", resp)
-        self.token = resp.json()["token"]
+        if not resp.is_success:
+            detail = "bad credentials" if resp.status_code in {401, 403} else "authentication failed"
+            raise NPMAPIError("POST", "/tokens", resp.status_code, detail)
+        try:
+            token = resp.json()["token"]
+        except (ValueError, KeyError, TypeError):
+            token = None
+        if not isinstance(token, str) or not token:
+            raise NPMAPIError("POST", "/tokens", resp.status_code, "invalid authentication response")
+        self.token = token
 
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.token}"}
 
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        payload = kwargs.get("json") or {}
+        secrets = []
+        if path.startswith("/nginx/access-lists"):
+            secrets = [item["password"] for item in payload.get("items", []) if item.get("password")]
+        if method.upper() == "POST" and path.startswith("/nginx/certificates"):
+            meta = payload.get("meta", {})
+            credentials = meta.get("dns_provider_credentials")
+            if credentials:
+                secrets = [credentials, *(line.partition("=")[2].strip() for line in credentials.splitlines())]
+            propagation = meta.get("propagation_seconds") or 0
+            read_timeout = 3600 if path.endswith("/renew") else min(3600, max(300, propagation + 120))
+            kwargs.setdefault("timeout", httpx.Timeout(30, read=read_timeout))
         if not self.token:
             self._authenticate()
         resp = self._send(method, path, headers=self._auth_headers(), **kwargs)
         if resp.status_code == 401:
             self._authenticate()
             resp = self._send(method, path, headers=self._auth_headers(), **kwargs)
-        if resp.is_error:
-            self._raise_api_error(method, path, resp)
+        if resp.status_code == 401:
+            raise NPMAPIError(method, path, resp.status_code, "bad credentials")
+        if not resp.is_success:
+            sent_token = resp.request.headers.get("Authorization", "").removeprefix("Bearer ")
+            self._raise_api_error(method, path, resp, [*secrets, sent_token])
         if not resp.content:
             return None
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError:
+            raise NPMAPIError(method, path, resp.status_code, "invalid JSON response") from None
 
     def npm_version(self) -> tuple[int, int]:
         """(major, minor) from NPM's unauthenticated GET /api/, cached per process."""
         if self._version is None:
             resp = self._send("GET", "/")
-            if resp.is_error:
+            if not resp.is_success:
                 self._raise_api_error("GET", "/", resp)
             version = resp.json().get("version") or {}
             # ponytail: builds that report no version are assumed current (>= 2.13).

@@ -1,7 +1,7 @@
 from __future__ import annotations
 from typing import Annotated, Optional, TYPE_CHECKING
 
-from pydantic import Field
+from pydantic import Field, StrictInt
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -44,16 +44,16 @@ class StreamTools:
             ),
         )
 
-    def get_stream(self, id: Annotated[int, Field(description="ID of the stream, from the matching list tool.")]) -> dict:
+    def get_stream(self, id: Annotated[StrictInt, Field(description="ID of the stream, from the matching list tool.")]) -> dict:
         """Fetch one TCP/UDP stream by ID, including its forwarding ports and protocol settings. Use this for one stream; use list_streams to find IDs or inspect all streams. This is read-only and does not change NPM. Returns the stream object with incoming port, destination, protocol flags, and status."""
         validate_positive_id(id)
         return self.client.get(f"/nginx/streams/{id}")
 
     def create_stream(
         self,
-        incoming_port: Annotated[int, Field(description="Public TCP/UDP port number accepted by this stream.")],
+        incoming_port: Annotated[StrictInt, Field(description="Public TCP/UDP port number accepted by this stream.")],
         forwarding_host: Annotated[str, Field(description="Hostname or IP address receiving stream traffic.")],
-        forwarding_port: Annotated[int, Field(description="Destination TCP/UDP port number.")],
+        forwarding_port: Annotated[StrictInt, Field(description="Destination TCP/UDP port number.")],
         tcp_forwarding: Annotated[bool, Field(description="Whether this stream forwards TCP traffic.")] = True,
         udp_forwarding: Annotated[bool, Field(description="Whether this stream forwards UDP traffic.")] = False,
         dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
@@ -76,10 +76,10 @@ class StreamTools:
 
     def update_stream(
         self,
-        id: Annotated[int, Field(description="ID of the stream, from the matching list tool.")],
-        incoming_port: Annotated[Optional[int], Field(description="Public TCP/UDP port number accepted by this stream. For updates, omit to keep the current value.")] = None,
+        id: Annotated[StrictInt, Field(description="ID of the stream, from the matching list tool.")],
+        incoming_port: Annotated[Optional[StrictInt], Field(description="Public TCP/UDP port number accepted by this stream. For updates, omit to keep the current value.")] = None,
         forwarding_host: Annotated[Optional[str], Field(description="Hostname or IP address receiving stream traffic. For updates, omit to keep the current value.")] = None,
-        forwarding_port: Annotated[Optional[int], Field(description="Destination TCP/UDP port number. For updates, omit to keep the current value.")] = None,
+        forwarding_port: Annotated[Optional[StrictInt], Field(description="Destination TCP/UDP port number. For updates, omit to keep the current value.")] = None,
         tcp_forwarding: Annotated[Optional[bool], Field(description="Whether this stream forwards TCP traffic. For updates, omit to keep the current value.")] = None,
         udp_forwarding: Annotated[Optional[bool], Field(description="Whether this stream forwards UDP traffic. For updates, omit to keep the current value.")] = None,
         dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
@@ -112,21 +112,21 @@ class StreamTools:
             return dry_run_preview("PUT", f"/nginx/streams/{id}", existing)
         return self.client.put(f"/nginx/streams/{id}", json=existing)
 
-    def delete_stream(self, id: Annotated[int, Field(description="ID of the stream, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> bool | dict:
+    def delete_stream(self, id: Annotated[StrictInt, Field(description="ID of the stream, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> bool | dict:
         """Permanently delete a TCP/UDP stream by ID; NPM stops forwarding that port immediately and this cannot be undone. List streams first to confirm the ID. Returns True on success. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("DELETE", f"/nginx/streams/{id}")
         return self.client.delete(f"/nginx/streams/{id}")
 
-    def enable_stream(self, id: Annotated[int, Field(description="ID of the stream, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
+    def enable_stream(self, id: Annotated[StrictInt, Field(description="ID of the stream, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
         """Enable a disabled TCP/UDP stream by ID so NPM forwards its incoming port again. Use update_stream to change ports or protocol flags; list_streams shows current status. This changes the stream state in NPM. Returns the updated stream object. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("POST", f"/nginx/streams/{id}/enable")
         return self.client.post(f"/nginx/streams/{id}/enable")
 
-    def disable_stream(self, id: Annotated[int, Field(description="ID of the stream, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
+    def disable_stream(self, id: Annotated[StrictInt, Field(description="ID of the stream, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
         """Disable a TCP/UDP stream by ID while retaining its forwarding configuration. Use delete_stream to remove it; list_streams shows current status. NPM stops forwarding this stream while disabled. Returns the updated stream object. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
         if dry_run:

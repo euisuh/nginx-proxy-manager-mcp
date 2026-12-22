@@ -1,13 +1,15 @@
-"""Run the proxy-host tools against a real NPM container.
+"""Run the MCP resource tools against a real NPM container.
 
 Skipped unless NPM_LIVE_URL is set (the `integration` CI job sets it).
 """
 import os
+import subprocess
 import time
 
 import httpx
 import pytest
 
+PROXY = os.environ.get("NPM_LIVE_PROXY_URL", "http://localhost:8080").rstrip("/")
 BASE = os.environ.get("NPM_LIVE_URL", "").rstrip("/")
 EMAIL, PASSWORD = "integration@example.com", "integration-pass-1234"
 
@@ -45,11 +47,14 @@ def client():
     info = wait_for_api()
     if not info.get("setup"):
         create_admin()
-    os.environ.update(NPM_URL=BASE, NPM_EMAIL=EMAIL, NPM_PASSWORD=PASSWORD)
     from nginx_proxy_manager_mcp.npm_client import NPMClient
 
-    with NPMClient() as c:
-        yield c
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("NPM_URL", BASE)
+        env.setenv("NPM_EMAIL", EMAIL)
+        env.setenv("NPM_PASSWORD", PASSWORD)
+        with NPMClient() as c:
+            yield c
 
 
 def test_version_probe(client):
@@ -70,6 +75,91 @@ def test_proxy_host_create_list_delete(client):
     try:
         assert domain in [d for h in tools.list_proxy_hosts() for d in h["domain_names"]]
         assert tools.get_proxy_host(host_id)["forward_port"] == 8080
+        tools.update_proxy_host(host_id, forward_port=8081)
+        assert tools.get_proxy_host(host_id)["forward_port"] == 8081
     finally:
         assert tools.delete_proxy_host(host_id, dry_run=False) is True
     assert host_id not in [h["id"] for h in tools.list_proxy_hosts()]
+
+
+def test_redirection_update(client):
+    from nginx_proxy_manager_mcp.tools.redirection_hosts import RedirectionHostTools
+
+    tools = RedirectionHostTools(client)
+    host_id = tools.create_redirection_host(["redirect.example.test"], "target.example.test")["id"]
+    try:
+        tools.update_redirection_host(host_id, forward_http_code=308)
+        updated = tools.get_redirection_host(host_id)
+        assert updated["forward_http_code"] == 308
+        assert updated["forward_domain_name"] == "target.example.test"
+    finally:
+        assert tools.delete_redirection_host(host_id) is True
+
+
+def test_stream_update(client):
+    from nginx_proxy_manager_mcp.tools.streams import StreamTools
+
+    tools = StreamTools(client)
+    stream_id = tools.create_stream(9022, "127.0.0.1", 22)["id"]
+    try:
+        tools.update_stream(stream_id, forwarding_port=2222)
+        updated = tools.get_stream(stream_id)
+        assert updated["forwarding_port"] == 2222
+        assert updated["incoming_port"] == 9022
+    finally:
+        assert tools.delete_stream(stream_id) is True
+
+
+def test_access_list_update_preserves_basic_auth(client):
+    from nginx_proxy_manager_mcp.tools.access_lists import AccessListTools
+    from nginx_proxy_manager_mcp.tools.proxy_hosts import ProxyHostTools
+
+    access = AccessListTools(client)
+    proxy = ProxyHostTools(client)
+    domain = "protected.example.test"
+    credentials = ("alice", "integration-alice")
+    list_id = access.create_access_list(
+        "Private", items=[{"username": credentials[0], "password": credentials[1]}],
+    )["id"]
+    try:
+        host_id = proxy.create_proxy_host([domain], "http", "127.0.0.1", 81, access_list_id=list_id)["id"]
+        try:
+            headers = {"Host": domain}
+            assert httpx.get(PROXY, headers=headers, timeout=5).status_code == 401
+            assert httpx.get(PROXY, headers=headers, auth=credentials, timeout=5).status_code == 200
+
+            access.update_access_list(list_id, name="Still private")
+            updated = access.get_access_list(list_id)
+            assert updated["name"] == "Still private"
+            assert updated["items"][0]["password"] == ""
+            access.update_access_list(list_id, items=[*updated["items"], {"username": "bob", "password": "integration-bob"}])
+            assert httpx.get(PROXY, headers=headers, timeout=5).status_code == 401
+            for auth in (credentials, ("bob", "integration-bob")):
+                assert httpx.get(PROXY, headers=headers, auth=auth, timeout=5).status_code == 200
+        finally:
+            assert proxy.delete_proxy_host(host_id) is True
+    finally:
+        assert access.delete_access_list(list_id) is True
+
+
+def test_expiring_certificates_parse_real_npm_timestamp(client, tmp_path):
+    from nginx_proxy_manager_mcp.tools.diagnose import DiagnoseTools
+    from nginx_proxy_manager_mcp.tools.ssl_certs import SSLCertTools
+
+    domain = "cert.example.test"
+    key, cert = tmp_path / "fixture.key", tmp_path / "fixture.crt"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(key), "-out", str(cert), "-days", "2", "-subj", f"/CN={domain}",
+    ], check=True, capture_output=True)
+    cert_id = client.post("/nginx/certificates", json={"provider": "other", "nice_name": domain})["id"]
+    try:
+        client.post(f"/nginx/certificates/{cert_id}/upload", files={
+            "certificate": (cert.name, cert.read_bytes()),
+            "certificate_key": (key.name, key.read_bytes()),
+        })
+        expiry = next(row for row in DiagnoseTools(client).list_expiring_certificates() if row["id"] == cert_id)
+        assert expiry["days_left"] in {1, 2}
+        assert expiry["expires_on"]
+    finally:
+        assert SSLCertTools(client).delete_certificate(cert_id) is True

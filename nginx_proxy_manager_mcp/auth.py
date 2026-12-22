@@ -3,14 +3,17 @@ from __future__ import annotations
 import secrets
 from collections.abc import Awaitable, Callable
 
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
+
+from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMClient, NPMConnectionError
 
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 
 class HealthCheckMiddleware:
-    """Serve an unauthenticated liveness endpoint for SSE deployments."""
+    """Serve an unauthenticated liveness endpoint for HTTP transports."""
 
     def __init__(self, app: ASGIApp, path: str = "/healthz") -> None:
         self.app = app
@@ -30,20 +33,17 @@ class BearerTokenAuthMiddleware:
 
     def __init__(self, app: ASGIApp, token: str) -> None:
         self.app = app
-        self.token = token
+        self.expected = f"Bearer {token}".encode("ascii")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        headers = {
-            key.decode("latin-1").lower(): value.decode("latin-1")
-            for key, value in scope.get("headers", [])
-        }
-        expected = f"Bearer {self.token}"
-        provided = headers.get("authorization", "")
-        if not secrets.compare_digest(provided, expected):
+        provided = [
+            value for key, value in scope.get("headers", []) if key.lower() == b"authorization"
+        ]
+        if len(provided) != 1 or not secrets.compare_digest(provided[0], self.expected):
             response = JSONResponse(
                 {"error": "unauthorized", "detail": "Missing or invalid bearer token"},
                 status_code=401,
@@ -53,3 +53,22 @@ class BearerTokenAuthMiddleware:
             return
 
         await self.app(scope, receive, send)
+
+
+class ReadinessMiddleware:
+    """Check authenticated NPM API access on demand."""
+
+    def __init__(self, app: ASGIApp, client: NPMClient) -> None:
+        self.app = app
+        self.client = client
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("path") != "/readyz":
+            await self.app(scope, receive, send)
+            return
+        try:
+            response = await run_in_threadpool(self.client.get, "/nginx/proxy-hosts", timeout=5)
+            ready = isinstance(response, list)
+        except (NPMAPIError, NPMConnectionError):
+            ready = False
+        await JSONResponse({"ok": ready}, status_code=200 if ready else 503)(scope, receive, send)

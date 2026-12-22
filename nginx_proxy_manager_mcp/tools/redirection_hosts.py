@@ -1,7 +1,7 @@
 from __future__ import annotations
 from typing import Annotated, Optional, TYPE_CHECKING
 
-from pydantic import Field
+from pydantic import Field, StrictInt
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -48,7 +48,7 @@ class RedirectionHostTools:
             ),
         )
 
-    def get_redirection_host(self, id: Annotated[int, Field(description="ID of the redirection host, from the matching list tool.")]) -> dict:
+    def get_redirection_host(self, id: Annotated[StrictInt, Field(description="ID of the redirection host, from the matching list tool.")]) -> dict:
         """Fetch one redirection host by ID with its configured destination and status. Use this for a single redirect; use list_redirection_hosts to discover IDs or inspect all redirects. This is read-only and does not change NPM. Returns the host object with domains, destination, redirect code, and status."""
         validate_positive_id(id)
         return self.client.get(f"/nginx/redirection-hosts/{id}")
@@ -57,13 +57,17 @@ class RedirectionHostTools:
         self,
         domain_names: Annotated[list[str], Field(description="Domain names routed by this host or certificate.")],
         forward_domain_name: Annotated[str, Field(description="Destination hostname or URL for redirected requests.")],
-        forward_http_code: Annotated[int, Field(description="HTTP redirect status: 301, 302, 307, or 308.")] = 302,
+        forward_http_code: Annotated[StrictInt, Field(description="HTTP redirect status: 301, 302, 307, or 308.")] = 302,
         forward_scheme: Annotated[str, Field(description="Scheme of the redirect destination: http or https.")] = "https",
         preserve_path: Annotated[bool, Field(description="Whether to preserve the original request path in the redirect.")] = True,
         ssl_forced: Annotated[bool, Field(description="Whether NPM redirects HTTP requests to HTTPS.")] = False,
-        certificate_id: Annotated[Optional[int], Field(description="NPM certificate ID to attach; omit for no certificate.")] = None,
+        certificate_id: Annotated[Optional[StrictInt], Field(description="NPM certificate ID to attach; omit for no certificate.")] = None,
         block_exploits: Annotated[bool, Field(description="Whether NPM enables its exploit-blocking option.")] = True,
         dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
+        advanced_config: Annotated[str, Field(description="Additional Nginx directives for this host.")] = "",
+        http2_support: Annotated[bool, Field(description="Enable HTTP/2 for TLS connections.")] = False,
+        hsts_enabled: Annotated[bool, Field(description="Send the Strict-Transport-Security header.")] = False,
+        hsts_subdomains: Annotated[bool, Field(description="Include subdomains in the HSTS policy.")] = False,
     ) -> dict:
         """Create a host that redirects requests for domains to a destination using the selected HTTP status. Use this for URL redirection; use create_proxy_host to forward requests to an upstream server. NPM stores the redirect configuration; an attached certificate ID is referenced without requesting a certificate. Returns the created host object with its ID and redirect settings. Set dry_run=True to preview the exact request without changing NPM."""
         validate_domain_names(domain_names)
@@ -80,7 +84,10 @@ class RedirectionHostTools:
             "ssl_forced": ssl_forced,
             "certificate_id": certificate_id or 0,
             "block_exploits": block_exploits,
-            "advanced_config": "",
+            "advanced_config": advanced_config,
+            "http2_support": http2_support,
+            "hsts_enabled": hsts_enabled,
+            "hsts_subdomains": hsts_subdomains,
             "meta": {},
         }
         if dry_run:
@@ -89,16 +96,20 @@ class RedirectionHostTools:
 
     def update_redirection_host(
         self,
-        id: Annotated[int, Field(description="ID of the redirection host, from the matching list tool.")],
+        id: Annotated[StrictInt, Field(description="ID of the redirection host, from the matching list tool.")],
         domain_names: Annotated[Optional[list[str]], Field(description="Domain names routed by this host or certificate. For updates, omit to keep the current value.")] = None,
         forward_domain_name: Annotated[Optional[str], Field(description="Destination hostname or URL for redirected requests. For updates, omit to keep the current value.")] = None,
-        forward_http_code: Annotated[Optional[int], Field(description="HTTP redirect status: 301, 302, 307, or 308. For updates, omit to keep the current value.")] = None,
+        forward_http_code: Annotated[Optional[StrictInt], Field(description="HTTP redirect status: 301, 302, 307, or 308. For updates, omit to keep the current value.")] = None,
         forward_scheme: Annotated[Optional[str], Field(description="Scheme of the redirect destination: http or https. For updates, omit to keep the current value.")] = None,
         preserve_path: Annotated[Optional[bool], Field(description="Whether to preserve the original request path in the redirect. For updates, omit to keep the current value.")] = None,
         ssl_forced: Annotated[Optional[bool], Field(description="Whether NPM redirects HTTP requests to HTTPS. For updates, omit to keep the current value.")] = None,
-        certificate_id: Annotated[Optional[int], Field(description="NPM certificate ID to attach, or 0 to detach. Omit to keep the current value.")] = None,
+        certificate_id: Annotated[Optional[StrictInt], Field(description="NPM certificate ID to attach, or 0 to detach. Omit to keep the current value.")] = None,
         block_exploits: Annotated[Optional[bool], Field(description="Whether NPM enables its exploit-blocking option. For updates, omit to keep the current value.")] = None,
         dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
+        advanced_config: Annotated[Optional[str], Field(description="Additional Nginx directives for this host. Omit to keep the current value.")] = None,
+        http2_support: Annotated[Optional[bool], Field(description="Enable HTTP/2 for TLS connections. Omit to keep the current value.")] = None,
+        hsts_enabled: Annotated[Optional[bool], Field(description="Send the Strict-Transport-Security header. Omit to keep the current value.")] = None,
+        hsts_subdomains: Annotated[Optional[bool], Field(description="Include subdomains in the HSTS policy. Omit to keep the current value.")] = None,
     ) -> dict:
         """Update writable settings on an existing redirection host by ID. Use this to change domains, destination, or redirect behavior; use enable_redirection_host or disable_redirection_host for status only. NPM receives the merged writable fields. Returns the updated host object with its redirect settings. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
@@ -123,6 +134,10 @@ class RedirectionHostTools:
                 "ssl_forced": ssl_forced,
                 "certificate_id": certificate_id,
                 "block_exploits": block_exploits,
+                "advanced_config": advanced_config,
+                "http2_support": http2_support,
+                "hsts_enabled": hsts_enabled,
+                "hsts_subdomains": hsts_subdomains,
             }.items()
             if v is not None
         }
@@ -131,21 +146,21 @@ class RedirectionHostTools:
             return dry_run_preview("PUT", f"/nginx/redirection-hosts/{id}", existing)
         return self.client.put(f"/nginx/redirection-hosts/{id}", json=existing)
 
-    def delete_redirection_host(self, id: Annotated[int, Field(description="ID of the redirection host, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> bool | dict:
+    def delete_redirection_host(self, id: Annotated[StrictInt, Field(description="ID of the redirection host, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> bool | dict:
         """Permanently delete a redirection host by ID, removing its redirect configuration from NPM. Use disable_redirection_host to retain it while stopping redirects; list_redirection_hosts helps verify the ID. Deletion cannot be undone and applies the NPM configuration change. Returns True on success. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("DELETE", f"/nginx/redirection-hosts/{id}")
         return self.client.delete(f"/nginx/redirection-hosts/{id}")
 
-    def enable_redirection_host(self, id: Annotated[int, Field(description="ID of the redirection host, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
+    def enable_redirection_host(self, id: Annotated[StrictInt, Field(description="ID of the redirection host, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
         """Enable a disabled redirection host by ID so NPM serves its redirect again. Use update_redirection_host to edit destination or redirect code; list_redirection_hosts shows status. This changes NPM host state and applies its configuration. Returns the updated host object. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("POST", f"/nginx/redirection-hosts/{id}/enable")
         return self.client.post(f"/nginx/redirection-hosts/{id}/enable")
 
-    def disable_redirection_host(self, id: Annotated[int, Field(description="ID of the redirection host, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
+    def disable_redirection_host(self, id: Annotated[StrictInt, Field(description="ID of the redirection host, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
         """Disable a redirection host by ID while keeping its configuration in NPM. Use delete_redirection_host to remove it; use list_redirection_hosts to check status. This stops the redirect from being served and applies the configuration change. Returns the updated host object. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
         if dry_run:

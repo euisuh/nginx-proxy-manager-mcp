@@ -1,7 +1,8 @@
 {
   "mcpServers": {
     "nginx-proxy-manager": {
-      "serverUrl": "http://localhost:8000/sse"
+      "serverUrl": "http://localhost:8000/mcp",
+      "headers": {"Authorization": "Bearer YOUR_TOKEN"}
     }
   }
 }

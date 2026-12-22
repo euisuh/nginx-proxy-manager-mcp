@@ -97,3 +97,29 @@ def test_health_check_bypasses_bearer_auth_when_enabled(monkeypatch):
     app = apply_middleware(ok_app, get_sse_middleware())
     messages = anyio.run(collect_response, app, None, "/healthz")
     assert response_status(messages) == 200
+
+
+def test_malformed_bearer_header_returns_401():
+    app = BearerTokenAuthMiddleware(ok_app, token="secret")
+    messages = anyio.run(collect_response, app, [(b"authorization", b"Bearer \xff")])
+    assert response_status(messages) == 401
+
+
+def test_readiness_reports_npm_access_without_error_details():
+    from unittest.mock import MagicMock
+
+    from nginx_proxy_manager_mcp.auth import ReadinessMiddleware
+    from nginx_proxy_manager_mcp.npm_client import NPMConnectionError
+
+    client = MagicMock()
+    client.get.return_value = []
+    app = BearerTokenAuthMiddleware(ReadinessMiddleware(ok_app, client), token="secret")
+    assert response_status(anyio.run(collect_response, app, None, "/readyz")) == 401
+    client.get.assert_not_called()
+    headers = [(b"authorization", b"Bearer secret")]
+    assert response_status(anyio.run(collect_response, app, headers, "/readyz")) == 200
+    client.get.assert_called_once_with("/nginx/proxy-hosts", timeout=5)
+    client.get.side_effect = NPMConnectionError("upstream detail")
+    messages = anyio.run(collect_response, app, headers, "/readyz")
+    assert response_status(messages) == 503
+    assert messages[-1]["body"] == b'{"ok":false}'

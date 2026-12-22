@@ -24,7 +24,7 @@ def validate_port(value: int, field: str = "port") -> int:
 
 
 def validate_forward_scheme(value: str) -> str:
-    if value not in _ALLOWED_SCHEMES:
+    if not isinstance(value, str) or value not in _ALLOWED_SCHEMES:
         raise ValueError("forward_scheme must be one of: http, https")
     return value
 
@@ -112,17 +112,26 @@ def validate_access_clients(clients: Iterable[dict] | None) -> list[dict]:
     return clients
 
 
-def validate_access_items(items: Iterable[dict] | None) -> list[dict]:
+def validate_access_items(
+    items: Iterable[dict] | None, *, existing_users: set[str] | None = None,
+) -> list[dict]:
     if items is None:
         return []
     if not isinstance(items, list):
         raise ValueError("items must be a list")
+    usernames: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("each access-list item must be an object")
         if not item.get("username") or not isinstance(item.get("username"), str):
             raise ValueError("access-list item username must be a non-empty string")
-        if not item.get("password") or not isinstance(item.get("password"), str):
+        if item["username"] in usernames:
+            raise ValueError("access-list item usernames must be unique")
+        usernames.add(item["username"])
+        password = item.get("password")
+        if not isinstance(password, str) or (
+            not password and item["username"] not in (existing_users or set())
+        ):
             raise ValueError("access-list item password must be a non-empty string")
     return items
 
@@ -132,3 +141,19 @@ def validate_stream_protocols(tcp_forwarding: bool, udp_forwarding: bool) -> Non
         raise ValueError("tcp_forwarding and udp_forwarding must be booleans")
     if not tcp_forwarding and not udp_forwarding:
         raise ValueError("at least one of tcp_forwarding or udp_forwarding must be enabled")
+
+
+def validate_proxy_locations(locations: list[dict]) -> None:
+    required = {"path", "forward_scheme", "forward_host", "forward_port"}
+    for location in locations:
+        if not isinstance(location, dict) or not required <= location.keys():
+            raise ValueError("each location requires path, forward_scheme, forward_host and forward_port")
+        if location.keys() - required - {"advanced_config"}:
+            raise ValueError("location contains unsupported fields")
+        if not isinstance(location["path"], str) or not location["path"].strip():
+            raise ValueError("location path must be a non-empty string")
+        validate_forward_scheme(location["forward_scheme"])
+        validate_host(location["forward_host"], "location forward_host")
+        validate_port(location["forward_port"], "location forward_port")
+        if not isinstance(location.get("advanced_config", ""), str):
+            raise ValueError("location advanced_config must be a string")

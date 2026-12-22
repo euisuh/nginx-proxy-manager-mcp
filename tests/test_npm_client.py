@@ -196,3 +196,39 @@ def test_empty_success_body_returns_none():
         return_value=httpx.Response(200)
     )
     assert NPMClient().post("/nginx/proxy-hosts/1/enable") is None
+
+
+@respx.mock
+def test_certificate_requests_get_a_longer_read_timeout():
+    respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt"})
+    create = respx.post("http://npm.test/api/nginx/certificates").respond(201, json={"id": 1})
+    renew = respx.post("http://npm.test/api/nginx/certificates/1/renew").respond(200, json={"id": 1})
+    client = NPMClient()
+    client.post("/nginx/certificates", json={"meta": {"propagation_seconds": 600}})
+    client.post("/nginx/certificates/1/renew")
+    assert create.calls.last.request.extensions["timeout"]["read"] == 720
+    assert renew.calls.last.request.extensions["timeout"]["read"] >= 300
+    assert renew.calls.last.request.extensions["timeout"]["connect"] == 30
+
+
+@respx.mock
+def test_error_redacts_known_credentials_and_caps_detail():
+    respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt-sentinel"})
+    respx.post("http://npm.test/api/nginx/access-lists").respond(
+        500, text="http://user:pass@npm.test testpass jwt-sentinel basic-sentinel " + "x" * 1000,
+    )
+    with pytest.raises(NPMAPIError) as exc:
+        NPMClient().post("/nginx/access-lists", json={"items": [{"password": "basic-sentinel"}]})
+    assert len(exc.value.detail) == 512
+    assert "http://npm.test" in exc.value.detail
+    for secret in ("user:pass", "testpass", "jwt-sentinel", "basic-sentinel"):
+        assert secret not in str(exc.value)
+
+
+@respx.mock
+def test_login_failure_omits_upstream_response_body():
+    respx.post("http://npm.test/api/tokens").respond(401, text="testpass upstream-sensitive")
+    with pytest.raises(NPMAPIError, match="bad credentials") as exc:
+        NPMClient().get("/nginx/streams")
+    assert "testpass" not in str(exc.value)
+    assert "upstream-sensitive" not in str(exc.value)

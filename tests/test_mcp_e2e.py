@@ -330,13 +330,46 @@ def test_advanced_config_is_private_in_outputs_but_preserved_in_updates(npm, kin
     assert json.loads(update.calls.last.request.content) == {k: v for k, v in stored.items() if k != "id"}
 
 
+def test_proxy_location_round_trip_preserves_stored_directives(npm, monkeypatch):
+    import json
+
+    monkeypatch.delenv("NPM_ALLOW_ADVANCED_CONFIG", raising=False)
+    url = f"{NPM}/nginx/proxy-hosts/1"
+    location = {"path": "/api", "forward_scheme": "http", "forward_host": "app", "forward_port": 80}
+    stored = {"id": 1, "locations": [{**location, "advanced_config": "# existing"}]}
+    npm.get(url).respond(200, json=stored)
+    update = npm.put(url).respond(200, json=stored)
+
+    visible = call("get_proxy_host", {"id": 1}).data["locations"]
+    assert visible == [location]
+    new = {**location, "path": "/new"}
+    call("update_proxy_host", {"id": 1, "locations": [*visible, new]})
+    assert json.loads(update.calls.last.request.content)["locations"] == [*stored["locations"], new]
+
+    call("update_proxy_host", {"id": 1, "locations": [{**location, "advanced_config": ""}]})
+    assert json.loads(update.calls.last.request.content)["locations"] == [{**location, "advanced_config": ""}]
+
+
 def test_exposure_report_groups_routes_and_flags_access_list_findings(npm):
-    npm.get(f"{NPM}/nginx/access-lists").respond(200, json=[{"id": 3, "name": "LAN", "items": [{"password": "secret"}]}])
+    npm.get(f"{NPM}/nginx/access-lists", params={"expand": "items,clients"}).respond(200, json=[
+        {"name": "Malformed"},
+        {"id": 3, "name": "LAN", "items": [{"password": "secret"}]},
+        {"id": 4, "name": "Empty", "items": [], "clients": []},
+        {"id": 5, "name": "Open", "satisfy_any": True, "items": [{"password": "secret"}],
+         "clients": [{"directive": "allow", "address": "all"}]},
+        {"id": 6, "name": "Restricted", "clients": [{"directive": "deny", "address": "all"}]},
+        {"id": 8, "name": "Allow only", "clients": [{"directive": "allow", "address": "10.0.0.0/8"}]},
+    ])
     npm.get(f"{NPM}/nginx/proxy-hosts").respond(200, json=[
         {"id": 1, "enabled": True, "domain_names": ["app.test"], "access_list_id": 3,
          "locations": [{"path": "/api", "forward_host": "worker", "advanced_config": "private"}]},
         {"id": 2, "enabled": True, "access_list_id": 7},
         {"id": 3, "enabled": False, "access_list_id": 0},
+        {"id": 4, "enabled": True, "access_list_id": 4},
+        {"id": 5, "enabled": True, "access_list_id": 5},
+        {"id": 6, "enabled": True, "access_list_id": 6},
+        {"id": 7, "enabled": True, "access_list_id": 0},
+        {"id": 8, "enabled": True, "access_list_id": 8},
     ])
     npm.get(f"{NPM}/nginx/redirection-hosts").respond(200, json=[
         {"id": 4, "enabled": True, "forward_domain_name": "target.test"},
@@ -352,18 +385,23 @@ def test_exposure_report_groups_routes_and_flags_access_list_findings(npm):
     async def read_report():
         async with Client(mcp) as client:
             blocks = await client.read_resource("npm://exposure")
-            return json.loads(blocks[0].text)
+            report = json.loads(blocks[0].text)
+            assert (await client.call_tool("get_exposure_report", {})).data == report
+            return report
 
     report = asyncio.run(read_report())
-    protected, missing, disabled = report["proxy_hosts"]
+    protected, missing, disabled, empty, allow_all, restricted, unattached, allow_only = report["proxy_hosts"]
     assert protected["access_list_name"] == "LAN"
     assert protected["locations"] == [{"path": "/api", "forward_host": "worker"}]
     assert missing["findings"] == ["access_list_missing"]
-    assert disabled["findings"] == []
+    assert disabled["findings"] == protected["findings"] == restricted["findings"] == []
+    assert empty["findings"] == allow_all["findings"] == allow_only["findings"] == ["access_list_ineffective"]
+    assert unattached["findings"] == ["enabled_without_access_list"]
+    assert report["redirection_hosts"][0]["findings"] == []
     assert report["redirection_hosts"][0]["forward_domain_name"] == "target.test"
     stream = report["streams"][0]
     assert stream["incoming_port"] == 9022 and stream["forwarding_port"] == 22
-    assert stream["findings"] == ["enabled_without_access_list"]
+    assert stream["findings"] == ["listener_without_access_control"]
     assert "password" not in str(report)
 
 

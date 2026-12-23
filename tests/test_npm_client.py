@@ -1,9 +1,11 @@
+import asyncio
+
 import pytest
 import respx
 import httpx
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMClient, NPMConnectionError
+from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMClient, NPMConnectionError, NPMTimeoutError
 
 
 @pytest.fixture(autouse=True)
@@ -333,3 +335,51 @@ def test_timeout_budget_includes_first_login_and_401_retry(monkeypatch):
     respx.get("http://npm.test/api/nginx/certificates").mock(side_effect=respond)
     assert NPMClient().get("/nginx/certificates", timeout=5) == []
     assert timeouts == [5, 4, 3, 2]
+
+
+@pytest.mark.parametrize(("endpoint", "payload"), [
+    ("proxy-hosts", {"locations": [{"advanced_config": "# upstream marker"}]}),
+    ("proxy-hosts", {"advanced_config": "# upstream marker"}),
+    ("redirection-hosts", {"advanced_config": "# upstream marker"}),
+])
+@respx.mock
+def test_directive_write_errors_hide_upstream_body(endpoint, payload):
+    path = f"/nginx/{endpoint}/1"
+    respx.put(f"http://npm.test/api{path}").respond(500, text="Nginx failed: upstream marker")
+    client = NPMClient()
+    client.token = "jwt"
+    with pytest.raises(NPMAPIError, match="HTTP 500: request failed") as error:
+        client.put(path, json=payload)
+    assert "upstream marker" not in str(error.value)
+
+
+def test_deadline_stops_trickling_response(monkeypatch):
+    class TickStream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                yield b" "
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = TickStream()
+    http = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: http(transport=transport))
+    client = NPMClient()
+    client.token = "jwt"
+    with pytest.raises(NPMTimeoutError):
+        client.get("/nginx/proxy-hosts", timeout=0.08)
+    assert stream.closed
+
+
+@respx.mock
+def test_deadline_request_rejects_oversize_response():
+    respx.get("http://npm.test/api/nginx/proxy-hosts").respond(200, content=b" " * (8 * 1024 * 1024 + 1))
+    client = NPMClient()
+    client.token = "jwt"
+    with pytest.raises(NPMConnectionError, match="exceeds 8 MiB"):
+        client.get("/nginx/proxy-hosts", timeout=5)

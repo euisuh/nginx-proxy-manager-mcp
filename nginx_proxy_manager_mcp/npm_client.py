@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -52,13 +53,20 @@ class NPMClient:
     def _send(self, method: str, path: str, *, sensitive: bool = False, deadline: float | None = None, **kwargs: Any) -> httpx.Response:
         method = method.upper()
         try:
-            if deadline is not None:
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise httpx.TimeoutException("request deadline expired")
-                kwargs["timeout"] = remaining
-            return self._http.request(method, f"{self.base_url}/api{path}", **kwargs)
-        except httpx.TimeoutException:
+            url = f"{self.base_url}/api{path}"
+            if deadline is None:
+                return self._http.request(method, url, **kwargs)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise httpx.TimeoutException("request deadline expired")
+            kwargs["timeout"] = remaining
+            # Closing the loop must not wait for a stalled system DNS lookup.
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(self._send_bounded(method, url, remaining, **kwargs))
+            finally:
+                loop.close()
+        except (asyncio.TimeoutError, httpx.TimeoutException):
             advice = ""
             if method != "GET" and path != "/tokens":
                 advice = "; request may have completed"
@@ -73,6 +81,25 @@ class NPMClient:
                 f"Cannot reach NPM at {self._redact(self.base_url)} ({method} {path}): "
                 f"{detail}"
             ) from None
+
+    async def _send_bounded(self, method: str, url: str, budget: float, **kwargs: Any) -> httpx.Response:
+        async def receive() -> httpx.Response:
+            async with httpx.AsyncClient() as client:
+                headers = {**kwargs.pop("headers", {}), "Accept-Encoding": "identity"}
+                async with client.stream(method, url, headers=headers, **kwargs) as response:
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise NPMConnectionError("NPM returned an unsupported response encoding")
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(body) + len(chunk) > 8 * 1024 * 1024:
+                            raise NPMConnectionError("NPM response exceeds 8 MiB")
+                        body.extend(chunk)
+                    return httpx.Response(
+                        response.status_code, headers=response.headers, content=bytes(body),
+                        request=response.request,
+                    )
+
+        return await asyncio.wait_for(receive(), timeout=budget)
 
     def _redact(self, detail: str, extra: list[str] | None = None) -> str:
         detail = re.sub(r"(https?://)[^/\s@]+@", r"\1", detail, flags=re.IGNORECASE)
@@ -141,7 +168,13 @@ class NPMClient:
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
         payload = kwargs.get("json") or {}
         write = method.upper() != "GET"
-        sensitive = write and path.startswith(("/nginx/access-lists", "/nginx/certificates"))
+        sensitive = write and (
+            path.startswith(("/nginx/access-lists", "/nginx/certificates"))
+            or (path.startswith(("/nginx/proxy-hosts", "/nginx/redirection-hosts")) and (
+                payload.get("advanced_config")
+                or any(row.get("advanced_config") for row in payload.get("locations") or [] if isinstance(row, dict))
+            ))
+        )
         if method.upper() == "POST" and path.startswith("/nginx/certificates"):
             meta = payload.get("meta", {})
             propagation = meta.get("propagation_seconds") or 0

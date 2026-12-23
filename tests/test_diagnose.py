@@ -183,7 +183,10 @@ def test_certificate_deployment_resource_is_read_only(monkeypatch, not_after, st
     monkeypatch.setenv("NPM_TLS_PROBE_HOST", "npm-edge.test")
     connect = MagicMock()
     context = MagicMock()
-    context.wrap_socket.return_value.__enter__.return_value.getpeercert.return_value = {"notAfter": not_after}
+    def peer_cert(binary_form=False):
+        return b"test leaf" if binary_form else {"notAfter": not_after}
+
+    context.wrap_socket.return_value.__enter__.return_value.getpeercert.side_effect = peer_cert
     monkeypatch.setattr("socket.create_connection", connect)
     monkeypatch.setattr("ssl.create_default_context", lambda: context)
     npm = MagicMock()
@@ -196,10 +199,25 @@ def test_certificate_deployment_resource_is_read_only(monkeypatch, not_after, st
             resource = await mcp_client.read_resource("npm://certs/deployment/10/App.Example.com")
             return json.loads(resource[0].text)
 
-    assert asyncio.run(read())["status"] == status
+    report = asyncio.run(read())
+    assert report["status"] == status
+    from hashlib import sha256
+
+    fingerprint = sha256(b"test leaf").hexdigest()
+    assert report["served_sha256"] == fingerprint
     npm.get.assert_called_once_with("/nginx/certificates/10")
     connect.assert_called_once_with(("npm-edge.test", 443), timeout=5)
     context.wrap_socket.assert_called_once_with(connect.return_value.__enter__.return_value, server_hostname="app.example.com")
+
+    async def verify(expected):
+        async with Client(mcp) as mcp_client:
+            result = await mcp_client.call_tool("get_certificate_deployment", {
+                "certificate_id": 10, "domain": "app.example.com", "expected_sha256": expected,
+            })
+            return result.data["fingerprint_matches"]
+
+    assert asyncio.run(verify(fingerprint.upper())) is True
+    assert asyncio.run(verify("0" * 64)) is False
 
 
 def test_certificate_deployment_surfaces_verification_failure(monkeypatch, tools, data):
@@ -213,9 +231,9 @@ def test_certificate_deployment_surfaces_verification_failure(monkeypatch, tools
     monkeypatch.setattr("socket.create_connection", connect)
     monkeypatch.setattr("ssl.create_default_context", lambda: context)
 
-    assert tools.certificate_deployment(10, "example.com") == {"status": "domain_not_covered"}
+    assert tools.get_certificate_deployment(10, "example.com") == {"status": "domain_not_covered"}
     connect.assert_not_called()
-    assert tools.certificate_deployment(10, "app.example.com") == {
+    assert tools.get_certificate_deployment(10, "app.example.com") == {
         "configured_expires_on": "2026-10-25T00:00:00+00:00",
         "status": "certificate_unverified",
         "detail": "certificate has expired",

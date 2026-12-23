@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import socket
 import ssl
 from collections import defaultdict
@@ -44,11 +46,29 @@ def _matches(domain: str, names: list[str], *, route: bool = False) -> bool:
     return False
 
 
+def _ineffective_access_list(access_list: dict) -> bool:
+    rules = [rule for rule in access_list.get("clients") or [] if isinstance(rule, dict)]
+    return (
+        not access_list.get("items") and not any(rule.get("directive") == "deny" for rule in rules)
+    ) or (
+        bool(access_list.get("satisfy_any"))
+        and any(rule.get("directive") == "allow" and rule.get("address") == "all" for rule in rules)
+    )
+
+
 class DiagnoseTools:
     def __init__(self, client: NPMClient) -> None:
         self.client = client
 
-    def certificate_deployment(self, certificate_id: int, domain: str) -> dict:
+    def get_certificate_deployment(
+        self,
+        certificate_id: Annotated[StrictInt, Field(description="Configured NPM certificate ID.")],
+        domain: Annotated[str, Field(description="Concrete hostname for TLS verification.")],
+        expected_sha256: Annotated[str | None, Field(description="Optional expected leaf SHA-256 fingerprint, as 64 hex digits.")] = None,
+    ) -> dict:
+        """Check the verified TLS leaf served by NPM against the configured expiry and an optional expected fingerprint. Returns deployment status, expiry dates when available, and the verified leaf fingerprint."""
+        if expected_sha256 is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+            raise ValueError("expected_sha256 must be 64 hex digits")
         target = os.environ.get("NPM_TLS_PROBE_HOST")
         if not target:
             raise ValueError("Certificate deployment checks require NPM_TLS_PROBE_HOST")
@@ -65,12 +85,18 @@ class DiagnoseTools:
         except ValueError:
             return {"status": "configured_expiry_unavailable"}
 
-        result = {"configured_expires_on": configured.isoformat()}
+        result: dict[str, Any] = {"configured_expires_on": configured.isoformat()}
         try:
             context = ssl.create_default_context()
             with socket.create_connection((target, 443), timeout=5) as connection:
                 with context.wrap_socket(connection, server_hostname=domain) as tls:
                     expiry = (tls.getpeercert() or {}).get("notAfter")
+                    leaf = tls.getpeercert(binary_form=True)
+            if leaf:
+                fingerprint = hashlib.sha256(leaf).hexdigest()
+                result["served_sha256"] = fingerprint
+                if expected_sha256 is not None:
+                    result["fingerprint_matches"] = fingerprint == expected_sha256.lower()
             if not isinstance(expiry, str):
                 return {**result, "status": "served_expiry_unavailable"}
             served = datetime.fromtimestamp(ssl.cert_time_to_seconds(expiry), timezone.utc)
@@ -120,9 +146,13 @@ class DiagnoseTools:
         ]
         return result
 
-    def exposure_report(self) -> dict:
-        """Map configured proxy routes, redirects and stream listeners to their destinations and flag enabled routes without an attached NPM access list. This read-only report uses NPM configuration only."""
-        lists = {row["id"]: row.get("name") for row in self.client.get("/nginx/access-lists")}
+    def get_exposure_report(self) -> dict:
+        """Map configured routes to destinations and flag gaps in NPM access controls. Returns grouped proxy hosts, redirects, and stream listeners with configuration findings."""
+        lists = {
+            row["id"]: row
+            for row in self.client.get("/nginx/access-lists", params={"expand": "items,clients"})
+            if isinstance(row, dict) and type(row.get("id")) is int
+        }
         groups = {
             "proxy_hosts": ("domain_names", "forward_scheme", "forward_host", "forward_port", "ssl_forced"),
             "redirection_hosts": ("domain_names", "forward_scheme", "forward_domain_name", "forward_http_code"),
@@ -135,7 +165,8 @@ class DiagnoseTools:
                 row = {key: host[key] for key in ("id", "enabled", "certificate_id", *fields) if key in host}
                 list_id = host.get("access_list_id") if group == "proxy_hosts" else None
                 row["access_list_id"] = list_id or None
-                row["access_list_name"] = lists.get(list_id)
+                access_list = lists.get(list_id)
+                row["access_list_name"] = access_list.get("name") if access_list is not None else None
                 if group == "proxy_hosts":
                     row["locations"] = [
                         {key: location[key] for key in ("path", "forward_scheme", "forward_host", "forward_port") if key in location}
@@ -144,8 +175,13 @@ class DiagnoseTools:
                 findings = []
                 if list_id and list_id not in lists:
                     findings.append("access_list_missing")
-                if host.get("enabled") and not list_id:
-                    findings.append("enabled_without_access_list")
+                if host.get("enabled"):
+                    if group == "streams":
+                        findings.append("listener_without_access_control")
+                    elif group == "proxy_hosts" and not list_id:
+                        findings.append("enabled_without_access_list")
+                    elif access_list is not None and _ineffective_access_list(access_list):
+                        findings.append("access_list_ineffective")
                 row["findings"] = findings
                 rows.append(row)
         return report
@@ -193,6 +229,8 @@ def register_diagnose_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool 
     tools = DiagnoseTools(client)
     register_tools(mcp, (
         tools.find_host_by_domain,
+        tools.get_exposure_report,
+        tools.get_certificate_deployment,
         tools.list_expiring_certificates,
     ), read_only)
 
@@ -207,7 +245,7 @@ def register_diagnose_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool 
     @mcp.resource("npm://exposure", mime_type="application/json")
     def exposure_report() -> dict:
         """Map configured routes to upstreams and flag missing NPM access controls."""
-        return tools.exposure_report()
+        return tools.get_exposure_report()
 
     @mcp.resource("npm://certs/expiring", mime_type="application/json")
     def certificate_inventory() -> list[dict]:
@@ -217,7 +255,7 @@ def register_diagnose_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool 
     @mcp.resource("npm://certs/deployment/{certificate_id}/{domain}", mime_type="application/json")
     def certificate_deployment(certificate_id: int, domain: str) -> dict:
         """Compare a configured certificate expiry with the verified TLS leaf served for a domain."""
-        return tools.certificate_deployment(certificate_id, domain)
+        return tools.get_certificate_deployment(certificate_id, domain)
 
 
     @mcp.custom_route("/metrics", methods=["GET"])

@@ -264,6 +264,17 @@ class ProxyHostTools:
         validate_optional_positive_id(access_list_id or None, "access_list_id")  # 0 detaches
         with resource_update_lock("proxy-hosts", id):
             existing = self.client.get(f"/nginx/proxy-hosts/{id}")
+            if locations is not None:
+                stored_configs = {
+                    row["path"]: row["advanced_config"]
+                    for row in existing.get("locations") or []
+                    if isinstance(row, dict) and isinstance(row.get("path"), str) and "advanced_config" in row
+                }
+                locations = [
+                    {"advanced_config": stored_configs[row["path"]], **row}
+                    if row["path"] in stored_configs else row
+                    for row in locations
+                ]
             updates = {
                 k: v
                 for k, v in {

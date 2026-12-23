@@ -214,3 +214,37 @@ def test_prepare_admin_requires_disposable_opt_in(monkeypatch):
     with pytest.raises(pytest.skip.Exception, match="NPM_LIVE_DISPOSABLE"):
         prepare_admin()
     probe.assert_not_called()
+
+
+def test_exposure_report_flags_ineffective_and_missing_lists(client):
+    from contextlib import ExitStack
+
+    from nginx_proxy_manager_mcp.tools.access_lists import AccessListTools
+    from nginx_proxy_manager_mcp.tools.diagnose import DiagnoseTools
+    from nginx_proxy_manager_mcp.tools.proxy_hosts import ProxyHostTools
+
+    access = AccessListTools(client)
+    proxy = ProxyHostTools(client)
+    with ExitStack() as cleanup:
+        access_id = access.create_access_list(
+            "Exposure audit",
+            clients=[{"directive": "allow", "address": "0.0.0.0/0"}],
+            items=[{"username": "alice", "password": "integration-alice"}],
+            satisfy_any=True,
+        )["id"]
+        cleanup.callback(access.delete_access_list, access_id)
+        host_ids = {}
+        for label, list_id, finding in (
+            ("allow-all", access_id, "access_list_ineffective"),
+            ("no-list", None, "enabled_without_access_list"),
+        ):
+            host_id = proxy.create_proxy_host(
+                [f"{label}.example.test"], "http", "127.0.0.1", 81, access_list_id=list_id,
+            )["id"]
+            cleanup.callback(proxy.delete_proxy_host, host_id)
+            host_ids[host_id] = finding
+
+        report = DiagnoseTools(client).get_exposure_report()
+        rows = {row["id"]: row for row in report["proxy_hosts"]}
+        for host_id, finding in host_ids.items():
+            assert finding in rows[host_id]["findings"]

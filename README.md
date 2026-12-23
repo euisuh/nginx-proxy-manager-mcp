@@ -35,7 +35,7 @@ This server runs either:
 
 - 37 MCP tools for common NPM operations (table below).
 - `dry_run` on all mutating tools to preview NPM requests before applying them.
-- One-shot `create_proxy_host_with_letsencrypt` requests a certificate, then creates an HTTPS-forced proxy host. Both issuance tools reuse an unexpired Let's Encrypt certificate with the same normalized domain set and reject concurrent requests for that set. For long DNS-01 requests, use `background=True` and poll `get_certificate_job` with the returned ID.
+- One-shot `create_proxy_host_with_letsencrypt` requests a certificate, then creates an HTTPS-forced proxy host. Both issuance tools reuse a Let's Encrypt certificate with the same normalized domain set and more than 30 days remaining by default and reject concurrent requests for that set. For long DNS-01 requests, use `background=True` and poll `get_certificate_job` with the returned ID.
 - Let's Encrypt over HTTP-01 or DNS-01 (wildcards), with the request shape picked from the NPM version reported by `GET /api/`.
 - `NPM_READ_ONLY=true` registers only the 15 `list_`/`get_`/`find_` tools.
 - JWT auth against the NPM API with in-memory token caching and automatic re-authentication on `401`.
@@ -99,6 +99,8 @@ List tools support optional server-side filtering after fetching from NPM: `doma
 
 Read the `npm://exposure` MCP resource or call `get_exposure_report` to review domains, upstreams, custom locations, redirects, and TCP/UDP listeners. The read-only report flags missing access-list references and enabled proxy hosts with absent or ineffective lists. Enabled streams get the informational `listener_without_access_control` finding. Redirects carry no access-list finding. Public reachability depends on DNS, firewalls, and controls outside NPM. NPM appends an implicit deny-all to IP rules. An access list is flagged as ineffective if it has neither users nor IP rules, or if a catch-all allow appears before any deny and the list has no users or uses `satisfy_any`. Catch-all rules include `all`, `0.0.0.0/0`, and `::/0`.
 
+Set `NPM_EXPOSURE_PROBE_URL=http://app` for the bundled Compose network, or use the HTTP origin of an NPM listener reachable from the MCP server. Call `get_exposure_report(probe_domain="app.example.com")` to probe the root path of one enabled proxy hostname. The probe sends the hostname as the HTTP Host header, sends no credentials, and reports the status without following redirects or reading the body. A 2xx response succeeded without credentials, while a 401 or 403 denied access. Observations apply to the listener, path, and MCP server's network location. A redirect leaves the destination's access controls unverified.
+
 All mutating tools expose `dry_run=True`. Previews contain `method` and `path`, plus `json` when the request has a body; the HTTPS workflow returns two previews in `steps`. The flag suppresses mutating requests, though some previews read current state. Update tools send only the fields in NPM’s PUT schema. CI exercises update round-trips on NPM 2.12.6 and 2.17.1. Concurrent updates to the same resource are serialized within one MCP process. Changes made directly in NPM or through another MCP process can still race because NPM PUT does not expose a conditional update.
 
 ## Compared to other NPM MCP servers
@@ -143,6 +145,8 @@ services:
       MCP_HOST: 0.0.0.0
       MCP_PORT: 8000
       NPM_READ_ONLY: ${NPM_READ_ONLY:-false}
+      NPM_EXPOSURE_PROBE_URL: ${NPM_EXPOSURE_PROBE_URL:-}
+      NPM_CERT_REUSE_MIN_DAYS: ${NPM_CERT_REUSE_MIN_DAYS:-30}
       NPM_TLS_PROBE_HOST: ${NPM_TLS_PROBE_HOST:-}
       NPM_TLS_PROBE_PORT: ${NPM_TLS_PROBE_PORT:-443}
       NPM_TLS_PROBE_CAFILE: ${NPM_TLS_PROBE_CAFILE:-}
@@ -285,6 +289,8 @@ Example client config:
 | `MCP_HOST` | no | `127.0.0.1` | Bind address for HTTP and SSE; Docker Compose sets `0.0.0.0` inside the container while publishing only to localhost |
 | `MCP_ALLOWED_HOSTS` | no | unset | Additional exact HTTP Host values, comma-separated. Include the port when clients send one. |
 | `MCP_ALLOWED_ORIGINS` | no | unset | Additional exact browser origins, comma-separated. Include the scheme and any non-default port. |
+| `NPM_CERT_REUSE_MIN_DAYS` | no | `30` | A matching certificate must have more than this many days left to be reused. Accepts 0 through 3650. |
+| `NPM_EXPOSURE_PROBE_URL` | no | unset | HTTP origin of the NPM listener for optional no-credentials exposure probes. |
 | `NPM_TLS_PROBE_HOST` | no | unset | NPM TLS listener hostname or IP as seen by the MCP server. Enables certificate deployment checks. |
 | `NPM_TLS_PROBE_PORT` | no | `443` | HTTPS port reachable from the MCP server. |
 | `NPM_TLS_PROBE_CAFILE` | no | system trust | PEM CA bundle path on the MCP server. Mount the file read-only when using Docker. |
@@ -304,7 +310,7 @@ Request bodies follow the JSON schemas in NPM's `backend/schema/` and were check
 - NPM 2.13.0 removed `meta.letsencrypt_email` and `meta.letsencrypt_agree` and uses the NPM user's account email for Let's Encrypt. The server reads the version once from the unauthenticated `GET /api/` and only sends those fields to NPM older than 2.13; there, `email` is required.
 - Update tools send only the fields in NPM's PUT schema (see [#19](https://github.com/euisuh/nginx-proxy-manager-mcp/issues/19)).
 
-The live CI matrix exercises proxy, redirection, stream, and access-list updates and uploads a short-lived test certificate to check expiry parsing.
+The live CI matrix exercises proxy, redirection, stream, and access-list updates, checks exposure findings against real access lists, and uploads a short-lived test certificate to check expiry parsing.
 
 ## Architecture
 
@@ -322,14 +328,14 @@ The live CI matrix exercises proxy, redirection, stream, and access-list updates
 ```
 
 - `nginx_proxy_manager_mcp/server.py` validates required env vars, builds the FastMCP app, registers every tool module, and serves Streamable HTTP, SSE, or stdio.
-- `nginx_proxy_manager_mcp/npm_client.py` wraps `httpx`, exchanges the email/password for a JWT on first use, caches the token in memory, and re-authenticates once on `401`. API errors carry bounded, redacted details. Certificate timeouts report uncertain completion.
+- `nginx_proxy_manager_mcp/npm_client.py` wraps `httpx`, exchanges the email/password for a JWT on first use, caches the token in memory, and re-authenticates once on `401`. HTTPX environment proxies and CA overrides are disabled. [HTTPX environment variables](https://www.python-httpx.org/environment_variables/) API errors carry bounded, redacted details. Certificate timeouts report uncertain completion.
 - `nginx_proxy_manager_mcp/tools/` keeps one module per NPM resource. Adding a resource means adding one `register_*_tools(mcp, client)` function and one registration line.
 
 Use `/readyz` to check whether the configured NPM account can list proxy hosts. The endpoint returns HTTP 503 if that API call fails and requires the MCP bearer token when configured.
 
-Certificate issuance and renewal use longer timeouts. If a certificate request times out, check `list_certificates` before retrying. The combined HTTPS tool reports a matching certificate when it can identify one created during the request.
+Certificate issuance and renewal use longer timeouts. Pass `force_new=True` to either issuance tool to bypass reuse. The combined HTTPS tool verifies the saved certificate assignment, HTTPS enforcement, and Nginx deployment status. Deployment failures identify reused certificates in `reused_certificate`. If certificate issuance times out, `certificate_creation_uncertain` marks any candidate returned in `created_certificate` as unconfirmed. Check `list_certificates` before retrying or deleting a candidate. A timed-out host creation sets `proxy_creation_uncertain`.
 
-Proxy and redirection host create and update tools accept `advanced_config`, `http2_support`, `hsts_enabled`, and `hsts_subdomains`. Proxy host tools also accept `locations`. Pass an empty list to clear custom locations. Supplying nonempty Nginx directives, including within custom locations, requires the operator to set `NPM_ALLOW_ADVANCED_CONFIG=true` on the MCP server. Omitted fields preserve existing directives, including in replacement location lists when the path matches exactly. Empty strings can clear the directives. MCP results and previews omit `advanced_config` recursively because directives can contain credentials.
+Proxy and redirection host create and update tools accept `advanced_config`, `http2_support`, `hsts_enabled`, and `hsts_subdomains`. Proxy host tools also accept `locations`. Pass an empty list to clear custom locations. Supplying nonempty Nginx directives, including within custom locations, requires the operator to set `NPM_ALLOW_ADVANCED_CONFIG=true` on the MCP server. Omitted fields preserve existing directives, including in replacement location lists when the path matches exactly. Empty strings can clear the directives. MCP results and previews omit `advanced_config` recursively because directives can contain credentials. Changing a proxy upstream or redirect destination with hidden directives requires `preserve_advanced_config=True` or an explicit `advanced_config` value.
 
 New or replacement location paths must start with `/` and use ASCII letters, digits, `/`, `.`, `_`, `~`, `-`, or percent-encoded bytes. The path is passed as a literal Nginx location prefix.
 
@@ -360,7 +366,7 @@ Tagged releases (`vX.Y.Z`) publish the `nginx-proxy-manager-mcp-server` package 
 - `ghcr.io/euisuh/nginx-proxy-manager-mcp:<major>.<minor>` for semver tags
 - `ghcr.io/euisuh/nginx-proxy-manager-mcp:latest` for the newest tagged release
 
-Publishing requires the live NPM matrix to pass. Release builds use pinned actions and hash-verified Python dependencies. The Docker workflow publishes only on pushes to protected release tags that match the package version. Configure a GitHub tag ruleset for `v*.*.*` before releasing. Pull requests and manual runs build without publishing.
+Publishing requires the live NPM matrix to pass. Release builds use pinned actions and hash-verified Python dependencies. The Docker and PyPI workflows publish only on pushes to protected release tags that match the package version. Configure a GitHub tag ruleset for `v*.*.*` before releasing. Pull requests and manual runs build without publishing.
 
 ## Security
 

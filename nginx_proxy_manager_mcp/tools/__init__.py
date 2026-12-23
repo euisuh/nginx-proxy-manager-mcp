@@ -28,7 +28,7 @@ class NPMTool(FunctionTool):
         raise ToolError("Invalid tool arguments: " + "; ".join(details))
 
     def convert_result(self, raw_value: Any) -> ToolResult:
-        return super().convert_result(omit_fields(raw_value, {"advanced_config"}))
+        return super().convert_result(omit_fields(raw_value, {"advanced_config", "nginx_err"}))
 
 
 def register_tools(mcp: FastMCP, tools: Iterable[Callable], read_only: bool) -> None:

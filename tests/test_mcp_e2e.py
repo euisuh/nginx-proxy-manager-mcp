@@ -162,6 +162,7 @@ def test_certificate_timeout_recovers_matching_record(npm):
     }).data
     assert result["failed_step"] == "create_certificate"
     assert result["created_certificate"] == cert
+    assert result["certificate_creation_uncertain"] is True
     assert "check list_certificates before retrying" in result["error"]
     assert post.calls.last.request.extensions["timeout"]["read"] == 300
     assert not proxy.called
@@ -351,6 +352,43 @@ def test_proxy_location_round_trip_preserves_stored_directives(npm, monkeypatch)
     assert json.loads(update.calls.last.request.content)["locations"] == [{**location, "advanced_config": ""}]
 
 
+@pytest.mark.parametrize("change", [
+    {"forward_domain_name": "new.example.com"}, {"forward_scheme": "http"}, {"forward_http_code": 303},
+])
+def test_redirect_update_requires_approval_to_preserve_hidden_config(npm, change):
+    import json
+
+    url = f"{NPM}/nginx/redirection-hosts/1"
+    stored = {"id": 1, "forward_domain_name": "old.example.com", "forward_scheme": "https",
+              "forward_http_code": 302, "advanced_config": "return 302 https://old.example.com;"}
+    npm.get(url).respond(200, json=stored)
+    update = npm.put(url).respond(200, json=stored)
+    args = {"id": 1, **change}
+    for dry_run in (True, False):
+        with pytest.raises(ToolError, match="explicit approval"):
+            call("update_redirection_host", {**args, "dry_run": dry_run})
+    assert not update.called
+    output = call("update_redirection_host", {**args, "preserve_advanced_config": True}).data
+    payload = json.loads(update.calls.last.request.content)
+    assert payload == {k: v for k, v in (stored | change).items() if k != "id"}
+    assert "advanced_config" not in output
+
+
+def test_tls_deployment_resource_with_real_npm_client(npm, monkeypatch):
+    monkeypatch.setenv("NPM_TLS_PROBE_HOST", "listener.test")
+    route = npm.get(f"{NPM}/nginx/certificates/10").respond(200, json={"domain_names": ["other.test"]})
+    mcp = FastMCP("resource")
+    register_all(mcp, NPMClient(), read_only=True)
+
+    async def run():
+        async with Client(mcp) as client:
+            result = await client.read_resource("npm://certs/deployment/10/app.test")
+            assert "domain_not_covered" in result[0].text
+
+    asyncio.run(run())
+    assert route.called
+
+
 def test_exposure_report_groups_routes_and_flags_access_list_findings(npm):
     npm.get(f"{NPM}/nginx/access-lists", params={"expand": "items,clients"}).respond(200, json=[
         {"name": "Malformed"},
@@ -420,7 +458,7 @@ def test_combined_wildcard_dns_options_and_preview(npm):
     npm.get(f"{NPM}/nginx/certificates").respond(200, json=[])
     cert = npm.post(f"{NPM}/nginx/certificates").respond(201, json={"id": 3})
     proxy = npm.post(f"{NPM}/nginx/proxy-hosts").respond(201, json={"id": 4})
-    npm.get(f"{NPM}/nginx/proxy-hosts/4").respond(200, json={"id": 4, "meta": {"nginx_online": True}})
+    npm.get(f"{NPM}/nginx/proxy-hosts/4").respond(200, json={"id": 4, "certificate_id": 3, "ssl_forced": True, "meta": {"nginx_online": True}})
     preview = call("create_proxy_host_with_letsencrypt", {**args, "dry_run": True}).data
     assert "dns-sentinel" not in str(preview)
     assert not cert.called and not proxy.called
@@ -508,7 +546,7 @@ def test_certificate_job_survives_disconnect_and_prevents_duplicate_order(npm):
     npm.get(f"{NPM}/nginx/certificates").mock(side_effect=lambda _: httpx.Response(200, json=certificates))
     order = npm.post(f"{NPM}/nginx/certificates").mock(side_effect=issue)
     npm.post(f"{NPM}/nginx/proxy-hosts").respond(201, json={"id": 4})
-    npm.get(f"{NPM}/nginx/proxy-hosts/4").respond(200, json={"id": 4, "meta": {"nginx_online": True}})
+    npm.get(f"{NPM}/nginx/proxy-hosts/4").respond(200, json={"id": 4, "certificate_id": 9, "ssl_forced": True, "meta": {"nginx_online": True}})
     mcp = FastMCP("jobs")
     register_all(mcp, NPMClient(), read_only=False)
     args = {"domain_names": ["a.example.com", "b.example.com"]}
@@ -581,3 +619,82 @@ def test_synchronous_certificate_progress_notification(npm, monkeypatch):
             assert result.data == {"id": 9}
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(("code", "status"), [
+    (200, "success_without_credentials"), (401, "access_denied"), (403, "access_denied"), (301, "redirect"),
+])
+def test_exposure_probe_targets_operator_listener(npm, monkeypatch, code, status):
+    monkeypatch.setenv("NPM_EXPOSURE_PROBE_URL", "http://listener.test:8080")
+    npm.get(f"{NPM}/nginx/access-lists").respond(200, json=[])
+    npm.get(f"{NPM}/nginx/proxy-hosts").respond(200, json=[
+        {"id": 1, "enabled": 1, "domain_names": ["app.test"]},
+        {"id": 2, "enabled": 0, "domain_names": ["disabled.test"]},
+    ])
+    npm.get(f"{NPM}/nginx/redirection-hosts").respond(200, json=[])
+    npm.get(f"{NPM}/nginx/streams").respond(200, json=[])
+    probe = npm.get("http://listener.test:8080/").respond(
+        code, headers={"location": "http://elsewhere.test/"}, text="private response body",
+    )
+
+    for domain in ("disabled.test", "other.test"):
+        with pytest.raises(ToolError, match="enabled proxy hostname"):
+            call("get_exposure_report", {"probe_domain": domain}, read_only=True)
+    assert not probe.called
+    report = call("get_exposure_report", {"probe_domain": "APP.test."}, read_only=True).data
+    assert report["proxy_hosts"][0]["http_probe"] == {"domain": "app.test", "status": status, "status_code": code}
+    assert "private response body" not in str(report)
+    assert "http_probe" not in report["proxy_hosts"][1]
+    assert probe.call_count == 1
+    headers = probe.calls.last.request.headers
+    assert headers["host"] == "app.test"
+    assert "authorization" not in headers
+    assert "cookie" not in headers
+
+
+@pytest.mark.parametrize(("saved_tls", "error"), [
+    ({"certificate_id": 0, "ssl_forced": True}, "HTTPS enforcement"),
+    ({"certificate_id": 9, "ssl_forced": False}, "HTTPS enforcement"),
+    (None, "could not be verified"),
+])
+def test_failed_deployment_identifies_reused_certificate(npm, saved_tls, error):
+    cert = {"id": 9, "provider": "letsencrypt", "domain_names": ["app.test"], "expires_on": "2099-01-01T00:00:00Z"}
+    npm.get(f"{NPM}/nginx/certificates").respond(200, json=[cert])
+    write = npm.post(f"{NPM}/nginx/certificates")
+    npm.post(f"{NPM}/nginx/proxy-hosts").respond(201, json={"id": 4, "meta": {"nginx_err": "hidden config"}})
+    get = npm.get(f"{NPM}/nginx/proxy-hosts/4")
+    if saved_tls is None:
+        get.respond(503)
+    else:
+        get.respond(200, json={"id": 4, "meta": {"nginx_online": True}, **saved_tls})
+    result = call("create_proxy_host_with_letsencrypt", {
+        "domain_names": ["app.test"], "forward_scheme": "http", "forward_host": "app", "forward_port": 80,
+    }).data
+    assert result["ok"] is False
+    assert error in result["error"]
+    assert result["reused_certificate"] == {**cert, "reused": True}
+    assert "created_certificate" not in result
+    assert result["created_proxy_host"]["id"] == 4
+    assert "nginx_err" not in str(result["created_proxy_host"])
+    assert not write.called
+
+
+@pytest.mark.parametrize("force_new", [False, True])
+def test_proxy_timeout_reports_certificate_ownership(npm, force_new):
+    cert = {"id": 9, "provider": "letsencrypt", "domain_names": ["app.test"], "expires_on": "2099-01-01T00:00:00Z"}
+    npm.get(f"{NPM}/nginx/certificates").respond(200, json=[cert])
+    issue = npm.post(f"{NPM}/nginx/certificates").respond(201, json={"id": 10})
+    npm.post(f"{NPM}/nginx/proxy-hosts").mock(side_effect=httpx.ReadTimeout("host may have been saved"))
+    result = call("create_proxy_host_with_letsencrypt", {
+        "domain_names": ["app.test"], "forward_scheme": "http", "forward_host": "app", "forward_port": 80,
+        "force_new": force_new,
+    }).data
+    assert result["ok"] is False
+    assert result["proxy_creation_uncertain"] is True
+    if force_new:
+        assert issue.called
+        assert result["created_certificate"] == {"id": 10}
+    else:
+        assert not issue.called
+        assert "created_certificate" not in result
+        assert result["reused_certificate"] == {**cert, "reused": True}

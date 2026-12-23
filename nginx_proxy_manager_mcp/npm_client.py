@@ -84,7 +84,7 @@ class NPMClient:
 
     async def _send_bounded(self, method: str, url: str, budget: float, **kwargs: Any) -> httpx.Response:
         async def receive() -> httpx.Response:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(trust_env=False) as client:
                 headers = {**kwargs.pop("headers", {}), "Accept-Encoding": "identity"}
                 async with client.stream(method, url, headers=headers, **kwargs) as response:
                     if response.headers.get("content-encoding", "identity").lower() != "identity":

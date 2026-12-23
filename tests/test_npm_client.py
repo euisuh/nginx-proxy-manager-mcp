@@ -67,7 +67,7 @@ def test_concurrent_401s_refresh_once(monkeypatch):
         return httpx.Response(200, json=[])
 
     http = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda: http(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: http(transport=httpx.MockTransport(respond), **kwargs))
     with NPMClient() as client:
         client.token = "expired"
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -370,7 +370,7 @@ def test_deadline_stops_trickling_response(monkeypatch, explicit_timeout):
     stream = TickStream()
     http = httpx.AsyncClient
     transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
-    monkeypatch.setattr(httpx, "AsyncClient", lambda: http(transport=transport))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: http(transport=transport, **kwargs))
     if not explicit_timeout:
         real_wait_for = asyncio.wait_for
 
@@ -394,3 +394,17 @@ def test_request_rejects_oversize_response(kwargs):
     client.token = "jwt"
     with pytest.raises(NPMConnectionError, match="exceeds 8 MiB"):
         client.get("/nginx/proxy-hosts", **kwargs)
+
+
+@respx.mock
+def test_npm_client_disables_environment_proxy(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.test")
+    http = Mock(wraps=httpx.AsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", http)
+    respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt"})
+    respx.get("http://npm.test/api/nginx/proxy-hosts").respond(200, json=[])
+    assert NPMClient().get("/nginx/proxy-hosts") == []
+    assert len(http.call_args_list) == 2
+    assert all(call.kwargs["trust_env"] is False for call in http.call_args_list)

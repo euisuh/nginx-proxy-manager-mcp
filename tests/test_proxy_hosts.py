@@ -65,7 +65,7 @@ def test_create_proxy_host_dry_run_does_not_post(tools, client):
 
 def test_create_proxy_host_with_letsencrypt_success(tools, client):
     client.npm_version.return_value = (2, 12)
-    client.get.side_effect = [[], {"id": 10, "meta": {"nginx_online": True}}]
+    client.get.side_effect = [[], {"id": 10, "certificate_id": 5, "ssl_forced": True, "meta": {"nginx_online": True}}]
     client.post.side_effect = [
         {"id": 5, "provider": "letsencrypt"},
         {"id": 10, "domain_names": ["new.example.com"]},

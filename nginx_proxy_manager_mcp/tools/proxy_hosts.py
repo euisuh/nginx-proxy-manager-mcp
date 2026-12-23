@@ -8,7 +8,7 @@ if TYPE_CHECKING:
     from fastmcp import FastMCP
     from nginx_proxy_manager_mcp.npm_client import NPMClient
 
-from nginx_proxy_manager_mcp.npm_client import NPMConnectionError, NPMAPIError, omit_fields
+from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMConnectionError, NPMTimeoutError, omit_fields
 from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.filters import filter_items
 from nginx_proxy_manager_mcp.tools.payloads import letsencrypt_payload, redact_certificate_payload, resource_update_lock, update_payload
@@ -133,6 +133,7 @@ class ProxyHostTools:
         hsts_subdomains: Annotated[bool, Field(description="Include subdomains in the HSTS policy.")] = False,
         background: Annotated[bool, Field(description="Return a job ID immediately; poll with get_certificate_job.")] = False,
         ctx: Context = None,  # type: ignore[assignment]
+        force_new: Annotated[bool, Field(description="Request a new certificate even when a reusable one exists.")] = False,
     ) -> dict:
         """Request a Let's Encrypt certificate, then create a proxy host using that certificate with HTTPS forced. Use this for a new TLS-enabled proxy; use create_proxy_host when a certificate already exists or HTTPS forcing is not wanted. This triggers a certificate request before creating the host; failures report failed_step and any created certificate. Supports DNS-01 for wildcard domains and optional HTTP/2 and HSTS. Returns ok plus certificate and proxy_host objects on success. Set dry_run=True to preview the exact request without changing NPM."""
         validate_domain_names(domain_names)
@@ -175,12 +176,15 @@ class ProxyHostTools:
 
         return self.certs._run_issuance(
             cert_payload, background, ctx, lambda certificate: self._deploy_proxy(proxy_payload, certificate),
+            force_new=force_new,
         )
 
     def _deploy_proxy(self, proxy_payload: dict, certificate: dict) -> dict:
-        proxy_payload["certificate_id"] = certificate["id"]
+        certificate_id = certificate["id"]
+        proxy_payload["certificate_id"] = certificate_id
+        certificate_field = "reused_certificate" if certificate.get("reused") else "created_certificate"
         try:
-            proxy_host = self.client.post("/nginx/proxy-hosts", json=proxy_payload)
+            proxy_host = omit_fields(self.client.post("/nginx/proxy-hosts", json=proxy_payload), {"nginx_err"})
             host_id = proxy_host.get("id") if isinstance(proxy_host, dict) else None
             if type(host_id) is not int or host_id <= 0:
                 raise NPMAPIError("POST", "/nginx/proxy-hosts", 200, "NPM did not return a proxy host id")
@@ -189,7 +193,8 @@ class ProxyHostTools:
                 "ok": False,
                 "failed_step": "create_proxy_host",
                 "error": str(exc),
-                "created_certificate": certificate,
+                certificate_field: certificate,
+                **({"proxy_creation_uncertain": True} if isinstance(exc, NPMTimeoutError) else {}),
                 "created_proxy_host": None,
             }
 
@@ -200,16 +205,23 @@ class ProxyHostTools:
         else:
             online = (proxy_host.get("meta") or {}).get("nginx_online")
             if online is True:
-                return {"ok": True, "certificate": certificate, "proxy_host": proxy_host}
-            error = (
-                "NPM saved the proxy host but Nginx configuration failed"
-                if online in (False, 0) else "NPM did not report proxy host deployment status"
-            )
+                saved_certificate_id = proxy_host.get("certificate_id")
+                if (
+                    type(saved_certificate_id) is int and saved_certificate_id == certificate_id
+                    and proxy_host.get("ssl_forced") is True
+                ):
+                    return {"ok": True, "certificate": certificate, "proxy_host": proxy_host}
+                error = "NPM did not confirm the certificate assignment and HTTPS enforcement"
+            else:
+                error = (
+                    "NPM saved the proxy host but Nginx configuration failed"
+                    if online in (False, 0) else "NPM did not report proxy host deployment status"
+                )
         return {
             "ok": False,
             "failed_step": "create_proxy_host",
             "error": error,
-            "created_certificate": certificate,
+            certificate_field: certificate,
             "created_proxy_host": proxy_host,
         }
 

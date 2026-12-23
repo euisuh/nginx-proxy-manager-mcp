@@ -9,6 +9,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, TYPE_CHECKING, Any
 
+import httpx
 from pydantic import Field, StrictInt
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -152,8 +153,19 @@ class DiagnoseTools:
         ]
         return result
 
-    def get_exposure_report(self) -> dict:
-        """Map configured routes to destinations and flag gaps in NPM access controls. Returns grouped proxy hosts, redirects, and stream listeners with configuration findings."""
+    def get_exposure_report(
+        self,
+        probe_domain: Annotated[str | None, Field(description="Optionally request / without credentials for one enabled proxy hostname through the configured HTTP listener.")] = None,
+    ) -> dict:
+        """Map configured routes to destinations and flag gaps in NPM access controls. Returns grouped proxy hosts, redirects, and stream listeners. Set probe_domain to record the HTTP response from the MCP server's network location."""
+        if probe_domain is not None:
+            probe_domain = validate_host(probe_domain, "probe_domain").lower().rstrip(".")
+            target = httpx.URL(os.environ.get("NPM_EXPOSURE_PROBE_URL", ""))
+            if (
+                target.scheme != "http" or not target.host or target.userinfo
+                or target.raw_path != b"/" or target.fragment
+            ):
+                raise ValueError("NPM_EXPOSURE_PROBE_URL must be an HTTP listener origin")
         lists = {
             row["id"]: row
             for row in self.client.get("/nginx/access-lists", params={"expand": "items,clients"})
@@ -190,7 +202,35 @@ class DiagnoseTools:
                         findings.append("access_list_ineffective")
                 row["findings"] = findings
                 rows.append(row)
+        if probe_domain is not None:
+            for row in report["proxy_hosts"]:
+                if row.get("enabled") and any(
+                    name.lower().rstrip(".") == probe_domain for name in row.get("domain_names", [])
+                ):
+                    row["http_probe"] = self._probe_http(target, probe_domain)
+                    break
+            else:
+                raise ValueError("probe_domain must exactly match an enabled proxy hostname")
         return report
+
+    @staticmethod
+    def _probe_http(target: httpx.URL, domain: str) -> dict:
+        try:
+            with httpx.stream(
+                "GET", target, headers={"Host": domain}, timeout=5, trust_env=False, follow_redirects=False,
+            ) as response:
+                code = response.status_code
+        except httpx.RequestError:
+            return {"domain": domain, "status": "connection_failed"}
+
+        status = "other_response"
+        if 200 <= code < 300:
+            status = "success_without_credentials"
+        elif code in (401, 403):
+            status = "access_denied"
+        elif 300 <= code < 400:
+            status = "redirect"
+        return {"domain": domain, "status": status, "status_code": code}
 
     def list_expiring_certificates(
         self,
@@ -241,27 +281,27 @@ def register_diagnose_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool 
     ), read_only)
 
     @mcp.resource("npm://hosts", mime_type="application/json")
-    def host_inventory() -> dict:
+    async def host_inventory() -> dict:
         """Summarize proxy and redirection hosts for an NPM routing audit."""
         return {
-            "proxy_hosts": ProxyHostTools(client).list_proxy_hosts(compact=True),
-            "redirection_hosts": RedirectionHostTools(client).list_redirection_hosts(compact=True),
+            "proxy_hosts": await run_in_threadpool(ProxyHostTools(client).list_proxy_hosts, compact=True),
+            "redirection_hosts": await run_in_threadpool(RedirectionHostTools(client).list_redirection_hosts, compact=True),
         }
 
     @mcp.resource("npm://exposure", mime_type="application/json")
-    def exposure_report() -> dict:
+    async def exposure_report() -> dict:
         """Map configured routes to upstreams and flag missing NPM access controls."""
-        return tools.get_exposure_report()
+        return await run_in_threadpool(tools.get_exposure_report)
 
     @mcp.resource("npm://certs/expiring", mime_type="application/json")
-    def certificate_inventory() -> list[dict]:
+    async def certificate_inventory() -> list[dict]:
         """Summarize expired certificates and certificates expiring within 30 days."""
-        return tools.list_expiring_certificates()
+        return await run_in_threadpool(tools.list_expiring_certificates)
 
     @mcp.resource("npm://certs/deployment/{certificate_id}/{domain}", mime_type="application/json")
-    def certificate_deployment(certificate_id: int, domain: str) -> dict:
+    async def certificate_deployment(certificate_id: int, domain: str) -> dict:
         """Compare a configured certificate expiry with the verified TLS leaf served for a domain."""
-        return tools.get_certificate_deployment(certificate_id, domain)
+        return await run_in_threadpool(tools.get_certificate_deployment, certificate_id, domain)
 
 
     @mcp.custom_route("/metrics", methods=["GET"])

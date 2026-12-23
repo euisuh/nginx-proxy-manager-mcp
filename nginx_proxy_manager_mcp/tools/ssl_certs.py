@@ -1,7 +1,9 @@
 from __future__ import annotations
+
+import os
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from threading import Lock
 from typing import Annotated, Optional, TYPE_CHECKING
@@ -38,19 +40,27 @@ class SSLCertTools:
 
     def _run_issuance(
         self, payload: dict, background: bool, ctx: Context | None,
-        finish: Callable[[dict], dict] | None = None,
+        finish: Callable[[dict], dict] | None = None, *, force_new: bool = False,
     ) -> dict:
         domains = _domains(payload["domain_names"])
         steps = ["create_certificate"]
 
         def run() -> dict:
+            certificate = None
             try:
-                certificate = self._issue_certificate(payload, domains)
+                certificate = self._issue_certificate(payload, domains, force_new=force_new)
                 if finish is None or certificate.get("ok") is False:
                     return certificate
                 with self._guard:
                     steps.append("create_proxy_host")
                 return finish(certificate)
+            except Exception as exc:
+                if not background:
+                    raise
+                result: dict = {"ok": False, "failed_step": steps[-1], "error": type(exc).__name__}
+                if certificate is not None:
+                    result["reused_certificate" if certificate.get("reused") else "created_certificate"] = certificate
+                return result
             finally:
                 with self._guard:
                     self._issuing.remove(domains)
@@ -95,20 +105,24 @@ class SSLCertTools:
             steps = list(stages)
             if not future.done():
                 return {"status": "running", "step": steps[-1], "completed_steps": steps[:-1]}
-        try:
-            result = future.result()
-        except Exception:
-            result = {"ok": False, "error": "certificate workflow failed"}
+        result = future.result()
         if result.get("ok") is False:
             return {"status": "failed", "step": result.get("failed_step", steps[-1]), "completed_steps": steps[:-1], "result": result}
         return {"status": "succeeded", "completed_steps": steps, "result": result}
 
-    def _issue_certificate(self, payload: dict, domains: frozenset[str]) -> dict:
+    def _issue_certificate(self, payload: dict, domains: frozenset[str], *, force_new: bool) -> dict:
+        reuse_days = int(os.environ.get("NPM_CERT_REUSE_MIN_DAYS") or "30")
+        if not 0 <= reuse_days <= 3650:
+            raise ValueError("NPM_CERT_REUSE_MIN_DAYS must be between 0 and 3650")
+        minimum_expiry = datetime.now(timezone.utc) + timedelta(days=reuse_days)
         previous_ids: set[int] | None = None
         try:
             certificates = self.list_certificates()
-            previous_ids = {cert["id"] for cert in certificates}
-            for cert in certificates:
+            previous_ids = {cert["id"] for cert in certificates if type(cert.get("id")) is int}
+            for cert in ([] if force_new else certificates):
+                certificate_id = cert.get("id")
+                if type(certificate_id) is not int or certificate_id <= 0:
+                    continue
                 if cert.get("provider") != "letsencrypt" or _domains(cert.get("domain_names") or []) != domains:
                     continue
                 try:
@@ -117,7 +131,7 @@ class SSLCertTools:
                     continue
                 if expiry.tzinfo is None:
                     expiry = expiry.replace(tzinfo=timezone.utc)
-                if expiry > datetime.now(timezone.utc):
+                if expiry > minimum_expiry:
                     return {**cert, "reused": True}
             certificate = self.client.post("/nginx/certificates", json=payload)
             certificate_id = certificate.get("id") if isinstance(certificate, dict) else None
@@ -126,18 +140,23 @@ class SSLCertTools:
             return certificate
         except (NPMAPIError, NPMConnectionError) as exc:
             recovered = None
-            if isinstance(exc, NPMTimeoutError) and previous_ids is not None:
+            uncertain = isinstance(exc, NPMTimeoutError)
+            if uncertain and previous_ids is not None:
                 try:
                     matches = [
                         cert for cert in self.list_certificates()
-                        if cert["id"] not in previous_ids and cert.get("provider") == "letsencrypt"
+                        if type(cert.get("id")) is int and cert["id"] > 0 and cert["id"] not in previous_ids
+                        and cert.get("provider") == "letsencrypt"
                         and _domains(cert.get("domain_names") or []) == domains
                     ]
                     if len(matches) == 1:
                         recovered = matches[0]
                 except (NPMAPIError, NPMConnectionError):
                     pass
-            return self._issuance_failure(str(exc), recovered)
+            result = self._issuance_failure(str(exc), recovered)
+            if uncertain:
+                result["certificate_creation_uncertain"] = True
+            return result
 
     @staticmethod
     def _issuance_failure(error: str, certificate: dict | None) -> dict:
@@ -175,6 +194,7 @@ class SSLCertTools:
         dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
         background: Annotated[bool, Field(description="Return a job ID immediately; poll with get_certificate_job.")] = False,
         ctx: Context = None,  # type: ignore[assignment]
+        force_new: Annotated[bool, Field(description="Request a new certificate even when a reusable one exists.")] = False,
     ) -> dict:
         """Request a new Let's Encrypt certificate for the supplied domains, over HTTP-01 by default or DNS-01 with dns_challenge=True (required for wildcards). Use this when a certificate is needed without creating a proxy host; create_proxy_host_with_letsencrypt also creates an HTTPS-forced host. This sends a certificate request to NPM and may contact Let's Encrypt. Returns the certificate object with its ID, domains, and status. Set dry_run=True to preview the exact request without changing NPM."""
         validate_domain_names(domain_names)
@@ -186,7 +206,7 @@ class SSLCertTools:
         )
         if dry_run:
             return {**dry_run_preview("POST", "/nginx/certificates", redact_certificate_payload(payload)), **notes}
-        return self._run_issuance(payload, background, ctx)
+        return self._run_issuance(payload, background, ctx, force_new=force_new)
 
     def get_certificate(self, id: Annotated[StrictInt, Field(description="ID of the certificate, from list_certificates.")]) -> dict:
         """Fetch one certificate by ID, including provider, domain names, expiry and meta. Use this for one certificate's details; use list_certificates to find IDs and find_host_by_domain to see which hosts use it. This is read-only and omits DNS provider credentials and private keys. Returns the NPM certificate object."""

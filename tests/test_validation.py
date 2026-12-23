@@ -121,3 +121,18 @@ def test_validate_stream_protocols_requires_tcp_or_udp():
     validate_stream_protocols(False, True)
     with pytest.raises(ValueError):
         validate_stream_protocols(False, False)
+
+
+def test_email_length_is_bounded():
+    from nginx_proxy_manager_mcp.validation import validate_email
+
+    with pytest.raises(ValueError, match="email must be a valid email address"):
+        validate_email("user@" + "a." * 4096)
+
+
+@pytest.mark.parametrize("address", ["fe80::1%eth0", "fe80::1%bad scope", "fe80::1%bad\nscope"])
+def test_ipv6_scope_identifiers_are_rejected(address):
+    with pytest.raises(ValueError, match="scope identifier"):
+        validate_host(address)
+    with pytest.raises(ValueError, match="scope identifier"):
+        validate_access_clients([{"directive": "allow", "address": address}])

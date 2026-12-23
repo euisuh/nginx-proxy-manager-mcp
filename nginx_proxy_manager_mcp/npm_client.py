@@ -1,21 +1,23 @@
+import asyncio
 import json
 import os
 import re
 from threading import Lock
+from time import monotonic
 from typing import Any
 
 import httpx
 
 
 _CERTIFICATE_SECRETS = {"certificate_key", "dns_provider_credentials"}
-_ERROR_SECRETS = _CERTIFICATE_SECRETS | {"password", "secret", "token", "authorization", "hint"}
+_ERROR_SECRETS = _CERTIFICATE_SECRETS | {"password", "secret", "token", "authorization", "hint", "advanced_config"}
 
 
-def _omit_fields(value: Any, fields: set[str]) -> Any:
+def omit_fields(value: Any, fields: set[str]) -> Any:
     if isinstance(value, dict):
-        return {key: _omit_fields(item, fields) for key, item in value.items() if key.lower() not in fields}
+        return {key: omit_fields(item, fields) for key, item in value.items() if key.lower() not in fields}
     if isinstance(value, list):
-        return [_omit_fields(item, fields) for item in value]
+        return [omit_fields(item, fields) for item in value]
     return value
 
 
@@ -46,13 +48,25 @@ class NPMClient:
         self.token: str | None = None
         self._token_lock = Lock()
         self._version: tuple[int, int] | None = None
-        self._http = httpx.Client(timeout=30)
 
-    def _send(self, method: str, path: str, *, sensitive: bool = False, **kwargs: Any) -> httpx.Response:
+    def _send(self, method: str, path: str, *, sensitive: bool = False, deadline: float | None = None, **kwargs: Any) -> httpx.Response:
         method = method.upper()
         try:
-            return self._http.request(method, f"{self.base_url}/api{path}", **kwargs)
-        except httpx.TimeoutException:
+            url = f"{self.base_url}/api{path}"
+            remaining = 30 if deadline is None else deadline - monotonic()
+            if remaining <= 0:
+                raise httpx.TimeoutException("request deadline expired")
+            kwargs.setdefault("timeout", remaining)
+            # Closing the loop must not wait for a stalled system DNS lookup.
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(self._send_bounded(method, url, remaining, **kwargs))
+            finally:
+                try:
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                finally:
+                    loop.close()
+        except (asyncio.TimeoutError, httpx.TimeoutException):
             advice = ""
             if method != "GET" and path != "/tokens":
                 advice = "; request may have completed"
@@ -67,6 +81,25 @@ class NPMClient:
                 f"Cannot reach NPM at {self._redact(self.base_url)} ({method} {path}): "
                 f"{detail}"
             ) from None
+
+    async def _send_bounded(self, method: str, url: str, budget: float, **kwargs: Any) -> httpx.Response:
+        async def receive() -> httpx.Response:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                headers = {**kwargs.pop("headers", {}), "Accept-Encoding": "identity"}
+                async with client.stream(method, url, headers=headers, **kwargs) as response:
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise NPMConnectionError("NPM returned an unsupported response encoding")
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(body) + len(chunk) > 8 * 1024 * 1024:
+                            raise NPMConnectionError("NPM response exceeds 8 MiB")
+                        body.extend(chunk)
+                    return httpx.Response(
+                        response.status_code, headers=response.headers, content=bytes(body),
+                        request=response.request,
+                    )
+
+        return await asyncio.wait_for(receive(), timeout=budget)
 
     def _redact(self, detail: str, extra: list[str] | None = None) -> str:
         detail = re.sub(r"(https?://)[^/\s@]+@", r"\1", detail, flags=re.IGNORECASE)
@@ -89,7 +122,7 @@ class NPMClient:
             detail = "request failed"
         elif resp.content:
             try:
-                body = _omit_fields(resp.json(), _ERROR_SECRETS)
+                body = omit_fields(resp.json(), _ERROR_SECRETS)
             except ValueError:
                 detail = resp.text.strip()
             else:
@@ -105,9 +138,10 @@ class NPMClient:
             detail = resp.reason_phrase or "request failed"
         raise NPMAPIError(method, path, resp.status_code, self._redact(detail, secrets)[:512])
 
-    def _authenticate(self) -> str:
+    def _authenticate(self, deadline: float | None = None) -> str:
         resp = self._send(
             "POST", "/tokens", json={"identity": self._email, "secret": self._password},
+            deadline=min(deadline, monotonic() + 30) if deadline is not None else None,
         )
         if not resp.is_success:
             detail = "bad credentials" if resp.status_code in {401, 403} else "authentication failed"
@@ -120,27 +154,56 @@ class NPMClient:
             raise NPMAPIError("POST", "/tokens", resp.status_code, "invalid authentication response")
         return token
 
-    def _refresh_token(self, rejected_token: str | None) -> str:
-        with self._token_lock:
+    def _refresh_token(self, rejected_token: str | None, deadline: float | None = None) -> str:
+        lock_timeout = -1 if deadline is None else max(0.0, deadline - monotonic())
+        if not self._token_lock.acquire(timeout=lock_timeout):
+            raise NPMTimeoutError("NPM timed out waiting for authentication")
+        try:
             token = self.token
             if not token or token == rejected_token:
-                self.token = token = self._authenticate()
+                self.token = token = self._authenticate(deadline)
             return token
+        finally:
+            self._token_lock.release()
 
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        return self._request(method, path, **kwargs)
+
+    def _request(self, method: str, path: str, *, deadline: float | None = None, **kwargs: Any) -> Any:
         payload = kwargs.get("json") or {}
         write = method.upper() != "GET"
-        sensitive = write and path.startswith(("/nginx/access-lists", "/nginx/certificates"))
+        sensitive = write and (
+            path.startswith(("/nginx/access-lists", "/nginx/certificates"))
+            or (path.startswith(("/nginx/proxy-hosts", "/nginx/redirection-hosts")) and (
+                payload.get("advanced_config")
+                or any(row.get("advanced_config") for row in payload.get("locations") or [] if isinstance(row, dict))
+            ))
+        )
         if method.upper() == "POST" and path.startswith("/nginx/certificates"):
             meta = payload.get("meta", {})
             propagation = meta.get("propagation_seconds") or 0
             read_timeout = 3600 if path.endswith("/renew") else min(3600, max(300, propagation + 120))
             kwargs.setdefault("timeout", httpx.Timeout(30, read=read_timeout))
-        token = self.token or self._refresh_token(None)
-        resp = self._send(method, path, headers={"Authorization": f"Bearer {token}"}, sensitive=sensitive, **kwargs)
+        timeout = kwargs.get("timeout", 30)
+        if isinstance(timeout, (int, float)):
+            kwargs.pop("timeout", None)
+        if deadline is None:
+            budget = timeout.read if isinstance(timeout, httpx.Timeout) else timeout
+            deadline = monotonic() + (30 if budget is None else budget)
+        token = self.token or self._refresh_token(None, deadline)
+        resp = self._send(method, path, headers={"Authorization": f"Bearer {token}"}, sensitive=sensitive, deadline=deadline, **kwargs)
         if resp.status_code == 401:
-            token = self._refresh_token(token)
-            resp = self._send(method, path, headers={"Authorization": f"Bearer {token}"}, sensitive=sensitive, **kwargs)
+            token = self._refresh_token(token, deadline)
+            resp = self._send(method, path, headers={"Authorization": f"Bearer {token}"}, sensitive=sensitive, deadline=deadline, **kwargs)
+        if (
+            resp.status_code == 400 and method.upper() == "POST" and path == "/nginx/certificates"
+            and "letsencrypt_email" in payload.get("meta", {})
+            and any(field in resp.text.lower() for field in ("letsencrypt_email", "additionalproperties"))
+        ):
+            self._version = None
+            if self._npm_version(deadline) >= (2, 13):
+                meta = omit_fields(payload["meta"], {"letsencrypt_email", "letsencrypt_agree"})
+                return self._request(method, path, deadline=deadline, **{**kwargs, "json": {**payload, "meta": meta}})
         if resp.status_code == 401:
             raise NPMAPIError(method, path, resp.status_code, "bad credentials")
         if not resp.is_success:
@@ -149,20 +212,29 @@ class NPMClient:
         if not resp.content:
             return None
         try:
-            return _omit_fields(resp.json(), _CERTIFICATE_SECRETS)
+            return omit_fields(resp.json(), _CERTIFICATE_SECRETS)
         except ValueError:
             raise NPMAPIError(method, path, resp.status_code, "invalid JSON response") from None
 
     def npm_version(self) -> tuple[int, int]:
         """(major, minor) from NPM's unauthenticated GET /api/, cached per process."""
-        if self._version is None:
-            resp = self._send("GET", "/")
-            if not resp.is_success:
-                self._raise_api_error("GET", "/", resp)
-            version = resp.json().get("version") or {}
-            # ponytail: builds that report no version are assumed current (>= 2.13).
-            self._version = (int(version.get("major", 2)), int(version.get("minor", 13)))
-        return self._version
+        return self._npm_version()
+
+    def _npm_version(self, deadline: float | None = None) -> tuple[int, int]:
+        cached = self._version
+        if cached is not None:
+            return cached
+        resp = self._send("GET", "/", deadline=deadline)
+        if not resp.is_success:
+            self._raise_api_error("GET", "/", resp)
+        try:
+            version = resp.json().get("version", {})
+            # Builds that omit version are assumed current (>= 2.13).
+            parsed = (int(version.get("major", 2)), int(version.get("minor", 13)))
+        except (ValueError, AttributeError, TypeError, OverflowError):
+            raise NPMAPIError("GET", "/", resp.status_code, "unrecognised version response") from None
+        self._version = parsed
+        return parsed
 
     def get(self, path: str, **kwargs: Any) -> Any:
         return self.request("GET", path, **kwargs)
@@ -177,7 +249,7 @@ class NPMClient:
         return self.request("DELETE", path, **kwargs)
 
     def close(self) -> None:
-        self._http.close()
+        """Requests own and close their HTTP connections."""
 
     def __enter__(self) -> "NPMClient":
         return self

@@ -37,7 +37,7 @@ def validate_redirect_code(value: int) -> int:
 
 
 def validate_email(value: str) -> str:
-    if not isinstance(value, str) or not _EMAIL_RE.match(value):
+    if not isinstance(value, str) or len(value) > 254 or not _EMAIL_RE.fullmatch(value):
         raise ValueError("email must be a valid email address")
     return value
 
@@ -63,6 +63,8 @@ def _validate_hostname(value: str, *, allow_wildcard: bool) -> str:
 def validate_host(value: str, field: str = "host") -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{field} must be a non-empty hostname or IP address")
+    if "%" in value:
+        raise ValueError(f"{field} must not include an IPv6 scope identifier")
     try:
         ipaddress.ip_address(value)
     except ValueError:
@@ -106,6 +108,8 @@ def validate_access_clients(clients: Iterable[dict] | None) -> list[dict]:
         address = client.get("address")
         if not isinstance(address, str):
             raise ValueError("access-list client address must be a string")
+        if "%" in address:
+            raise ValueError("access-list client address must not include an IPv6 scope identifier")
         try:
             ipaddress.ip_network(address, strict=False)
         except ValueError:

@@ -217,3 +217,48 @@ def test_create_letsencrypt_cert_wildcard_over_http_is_rejected(tools, client):
     with pytest.raises(ValueError, match="wildcard"):
         tools.create_letsencrypt_cert(domain_names=["*.example.com"])
     client.post.assert_not_called()
+
+
+def test_create_does_not_reuse_expired_or_custom_certificate(tools, client):
+    client.get.return_value = [
+        {"id": 1, "domain_names": ["example.com"], "provider": "letsencrypt", "expires_on": "2000-01-01"},
+        {"id": 2, "domain_names": ["example.com"], "provider": "other", "expires_on": "2099-01-01"},
+    ]
+    client.post.return_value = {"id": 3}
+    assert tools.create_letsencrypt_cert(["example.com"]) == {"id": 3}
+    client.post.assert_called_once()
+
+
+@pytest.mark.parametrize(("cert_id", "days_left", "force_new", "minimum_days"), [
+    (0, 90, False, 30), (True, 90, False, 30), (5, 1, False, 30),
+    (5, 90, True, 30), (5, 45, False, 60),
+])
+def test_issuance_skips_ineligible_certificate(tools, client, monkeypatch, cert_id, days_left, force_new, minimum_days):
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("NPM_CERT_REUSE_MIN_DAYS", str(minimum_days))
+    client.npm_version.return_value = (2, 16)
+    client.get.return_value = [{
+        "id": cert_id, "provider": "letsencrypt", "domain_names": ["app.test"],
+        "expires_on": (datetime.now(timezone.utc) + timedelta(days=days_left)).isoformat(),
+    }]
+    client.post.return_value = {"id": 7}
+    assert tools.create_letsencrypt_cert(["app.test"], force_new=force_new) == {"id": 7}
+    client.post.assert_called_once()
+
+
+def test_background_job_reports_certificate_after_unexpected_deployment_failure(tools, client):
+    client.get.return_value = []
+    client.post.return_value = {"id": 7}
+
+    def finish(cert):
+        raise KeyError("private exception detail")
+
+    job_id = tools._run_issuance({"domain_names": ["app.test"]}, True, None, finish)["job_id"]
+    future, _ = tools._jobs[job_id]
+    future.result(timeout=5)
+    job = tools.get_certificate_job(job_id)
+    assert job == {
+        "status": "failed", "step": "create_proxy_host", "completed_steps": ["create_certificate"],
+        "result": {"ok": False, "failed_step": "create_proxy_host", "error": "KeyError", "created_certificate": {"id": 7}},
+    }

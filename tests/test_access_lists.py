@@ -155,3 +155,20 @@ def test_concurrent_updates_do_not_restore_removed_rules():
         renaming.result()
 
     assert stored == {"name": "new", "items": [], "clients": []}
+
+
+def test_create_access_list_filters_entry_fields(tools, client):
+    tools.create_access_list(
+        "Private",
+        clients=[{"directive": "allow", "address": "127.0.0.1", "id": 1}],
+        items=[{"username": "alice", "password": "test", "hint": "t***"}],
+    )
+    payload = client.post.call_args.kwargs["json"]
+    assert payload["clients"] == [{"directive": "allow", "address": "127.0.0.1"}]
+    assert payload["items"] == [{"username": "alice", "password": "test"}]
+
+
+def test_create_access_list_rejects_blank_name(tools, client):
+    with pytest.raises(ValueError, match="name must be non-empty"):
+        tools.create_access_list("  ")
+    client.post.assert_not_called()

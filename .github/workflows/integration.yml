@@ -18,20 +18,6 @@ jobs:
           - version: "2.17.1"
             image: jc21/nginx-proxy-manager:2.17.1@sha256:d2af7b6fd844a03d20a4db93d0ec78391d66a87d71682ea84865bbb2493ad7de
     name: NPM ${{ matrix.version }}
-    services:
-      npm:
-        image: ${{ matrix.image }}
-        ports:
-          - 8181:81
-          - 8080:80
-        env:
-          DISABLE_IPV6: "true"
-          INITIAL_ADMIN_EMAIL: integration@example.com
-          INITIAL_ADMIN_PASSWORD: integration-pass-1234
-        # the image refuses to start unless these paths are mounted
-        volumes:
-          - npm-data:/data
-          - npm-letsencrypt:/etc/letsencrypt
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -39,7 +25,21 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: pip install -e . -r requirements-dev.txt
+      - name: Start disposable NPM
+        env:
+          NPM_IMAGE: ${{ matrix.image }}
+        run: |
+          NPM_LIVE_EMAIL=integration@example.com
+          NPM_LIVE_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+          echo "::add-mask::$NPM_LIVE_PASSWORD"
+          echo "NPM_LIVE_EMAIL=$NPM_LIVE_EMAIL" >> "$GITHUB_ENV"
+          echo "NPM_LIVE_PASSWORD=$NPM_LIVE_PASSWORD" >> "$GITHUB_ENV"
+          INITIAL_ADMIN_EMAIL="$NPM_LIVE_EMAIL" INITIAL_ADMIN_PASSWORD="$NPM_LIVE_PASSWORD" \
+            docker run -d --name npm -p 127.0.0.1:8181:81 -p 127.0.0.1:8080:80 \
+            -e DISABLE_IPV6=true -e INITIAL_ADMIN_EMAIL -e INITIAL_ADMIN_PASSWORD \
+            -v npm-data:/data -v npm-letsencrypt:/etc/letsencrypt "$NPM_IMAGE"
       - run: pytest -q tests/integration
         env:
+          NPM_LIVE_DISPOSABLE: "true"
           NPM_LIVE_URL: http://localhost:8181
           NPM_LIVE_PROXY_URL: http://localhost:8080

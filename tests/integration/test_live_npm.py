@@ -1,8 +1,9 @@
 """Run the MCP resource tools against a real NPM container.
 
-Skipped unless NPM_LIVE_URL is set (the `integration` CI job sets it).
+Requires NPM_LIVE_URL and explicit authorization for a disposable instance.
 """
 import os
+import secrets
 import subprocess
 import time
 
@@ -11,7 +12,8 @@ import pytest
 
 PROXY = os.environ.get("NPM_LIVE_PROXY_URL", "http://localhost:8080").rstrip("/")
 BASE = os.environ.get("NPM_LIVE_URL", "").rstrip("/")
-EMAIL, PASSWORD = "integration@example.com", "integration-pass-1234"
+EMAIL = os.environ.get("NPM_LIVE_EMAIL") or f"integration-{secrets.token_hex(8)}@example.com"
+PASSWORD = os.environ.get("NPM_LIVE_PASSWORD") or secrets.token_urlsafe(32)
 
 def wait_for_api() -> dict:
     deadline = time.time() + 180
@@ -36,10 +38,12 @@ def create_admin() -> None:
         "auth": {"type": "password", "secret": PASSWORD},
     }
     resp = httpx.post(f"{BASE}/api/users", json=body, timeout=30)
-    assert resp.status_code in (200, 201), f"admin setup failed: {resp.status_code} {resp.text}"
+    assert resp.status_code in (200, 201), f"admin setup failed: {resp.status_code}"
 
 
 def prepare_admin() -> None:
+    if os.environ.get("NPM_LIVE_DISPOSABLE") != "true":
+        pytest.skip("set NPM_LIVE_DISPOSABLE=true only for a disposable NPM instance")
     if wait_for_api().get("setup") is False:
         create_admin()
 
@@ -194,7 +198,53 @@ def test_prepare_admin_only_when_setup_is_explicitly_incomplete(monkeypatch, api
 
     module = sys.modules[__name__]
     create = Mock()
+    monkeypatch.setenv("NPM_LIVE_DISPOSABLE", "true")
     monkeypatch.setattr(module, "wait_for_api", lambda: api_info)
     monkeypatch.setattr(module, "create_admin", create)
     prepare_admin()
     assert create.call_count == int(needs_admin)
+
+def test_prepare_admin_requires_disposable_opt_in(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    probe = Mock()
+    monkeypatch.delenv("NPM_LIVE_DISPOSABLE", raising=False)
+    monkeypatch.setattr(sys.modules[__name__], "wait_for_api", probe)
+    with pytest.raises(pytest.skip.Exception, match="NPM_LIVE_DISPOSABLE"):
+        prepare_admin()
+    probe.assert_not_called()
+
+
+def test_exposure_report_flags_ineffective_and_missing_lists(client):
+    from contextlib import ExitStack
+
+    from nginx_proxy_manager_mcp.tools.access_lists import AccessListTools
+    from nginx_proxy_manager_mcp.tools.diagnose import DiagnoseTools
+    from nginx_proxy_manager_mcp.tools.proxy_hosts import ProxyHostTools
+
+    access = AccessListTools(client)
+    proxy = ProxyHostTools(client)
+    with ExitStack() as cleanup:
+        access_id = access.create_access_list(
+            "Exposure audit",
+            clients=[{"directive": "allow", "address": "0.0.0.0/0"}],
+            items=[{"username": "alice", "password": "integration-alice"}],
+            satisfy_any=True,
+        )["id"]
+        cleanup.callback(access.delete_access_list, access_id)
+        host_ids = {}
+        for label, list_id, finding in (
+            ("allow-all", access_id, "access_list_ineffective"),
+            ("no-list", None, "enabled_without_access_list"),
+        ):
+            host_id = proxy.create_proxy_host(
+                [f"{label}.example.test"], "http", "127.0.0.1", 81, access_list_id=list_id,
+            )["id"]
+            cleanup.callback(proxy.delete_proxy_host, host_id)
+            host_ids[host_id] = finding
+
+        report = DiagnoseTools(client).get_exposure_report()
+        rows = {row["id"]: row for row in report["proxy_hosts"]}
+        for host_id, finding in host_ids.items():
+            assert finding in rows[host_id]["findings"]

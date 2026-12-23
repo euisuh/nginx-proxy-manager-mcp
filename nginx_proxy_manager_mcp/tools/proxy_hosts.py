@@ -1,17 +1,17 @@
 from __future__ import annotations
-from datetime import datetime, timezone
 from typing import Annotated, Optional, TYPE_CHECKING
 
+from fastmcp import Context
 from pydantic import Field, StrictInt
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
     from nginx_proxy_manager_mcp.npm_client import NPMClient
 
-from nginx_proxy_manager_mcp.npm_client import NPMTimeoutError, NPMConnectionError, NPMAPIError
+from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMConnectionError, NPMTimeoutError, omit_fields
 from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.filters import filter_items
-from nginx_proxy_manager_mcp.tools.payloads import letsencrypt_payload, resource_update_lock, update_payload
+from nginx_proxy_manager_mcp.tools.payloads import letsencrypt_payload, redact_certificate_payload, resource_update_lock, update_payload
 from nginx_proxy_manager_mcp.tools.previews import dry_run_preview
 from nginx_proxy_manager_mcp.tools.ssl_certs import SSLCertTools
 from nginx_proxy_manager_mcp.validation import (
@@ -28,8 +28,9 @@ from nginx_proxy_manager_mcp.validation import (
 
 
 class ProxyHostTools:
-    def __init__(self, client: NPMClient) -> None:
+    def __init__(self, client: NPMClient, certs: SSLCertTools | None = None) -> None:
         self.client = client
+        self.certs = certs or SSLCertTools(client)
 
     def list_proxy_hosts(
         self,
@@ -123,8 +124,18 @@ class ProxyHostTools:
         allow_websocket_upgrade: Annotated[bool, Field(description="Whether NPM allows WebSocket upgrades.")] = False,
         email: Annotated[Optional[str], Field(description="Let's Encrypt account email. Required on NPM before 2.13; ignored on 2.13+, where NPM uses the NPM user's account email.")] = None,
         dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
+        dns_challenge: Annotated[bool, Field(description="Use DNS-01 validation instead of HTTP-01. Required for wildcard domains; needs dns_provider and dns_provider_credentials.")] = False,
+        dns_provider: Annotated[Optional[str], Field(description="Certbot DNS plugin ID known to NPM, for example cloudflare, route53 or digitalocean. Only with dns_challenge=True.")] = None,
+        dns_provider_credentials: Annotated[Optional[str], Field(description="Credentials file contents for the DNS plugin, for example 'dns_cloudflare_api_token = ...'. Only with dns_challenge=True. The MCP server removes credentials from NPM responses and redacts them in dry-run previews.")] = None,
+        propagation_seconds: Annotated[Optional[StrictInt], Field(description="Seconds to wait for DNS propagation before validation; omit for the plugin default. Only with dns_challenge=True.")] = None,
+        http2_support: Annotated[bool, Field(description="Enable HTTP/2 for TLS connections.")] = False,
+        hsts_enabled: Annotated[bool, Field(description="Send the Strict-Transport-Security header.")] = False,
+        hsts_subdomains: Annotated[bool, Field(description="Include subdomains in the HSTS policy.")] = False,
+        background: Annotated[bool, Field(description="Return a job ID immediately; poll with get_certificate_job.")] = False,
+        ctx: Context = None,  # type: ignore[assignment]
+        force_new: Annotated[bool, Field(description="Request a new certificate even when a reusable one exists.")] = False,
     ) -> dict:
-        """Request a Let's Encrypt certificate, then create a proxy host using that certificate with HTTPS forced. Use this for a new TLS-enabled proxy; use create_proxy_host when a certificate already exists or HTTPS forcing is not wanted. This triggers a certificate request before creating the host; failures report failed_step and any created certificate. Returns ok plus certificate and proxy_host objects on success. Set dry_run=True to preview the exact request without changing NPM."""
+        """Request a Let's Encrypt certificate, then create a proxy host using that certificate with HTTPS forced. Use this for a new TLS-enabled proxy; use create_proxy_host when a certificate already exists or HTTPS forcing is not wanted. This triggers a certificate request before creating the host; failures report failed_step and any created certificate. Supports DNS-01 for wildcard domains and optional HTTP/2 and HSTS. Returns ok plus certificate and proxy_host objects on success. Set dry_run=True to preview the exact request without changing NPM."""
         validate_domain_names(domain_names)
         validate_forward_scheme(forward_scheme)
         validate_host(forward_host, "forward_host")
@@ -132,7 +143,10 @@ class ProxyHostTools:
         if email is not None:
             validate_email(email)
         validate_optional_positive_id(access_list_id, "access_list_id")
-        cert_payload = letsencrypt_payload(self.client, domain_names, email)
+        cert_payload, notes = letsencrypt_payload(
+            self.client, domain_names, email, dns_challenge,
+            dns_provider, dns_provider_credentials, propagation_seconds, dry_run=dry_run,
+        )
         proxy_payload = {
             "domain_names": domain_names,
             "forward_scheme": forward_scheme,
@@ -145,6 +159,9 @@ class ProxyHostTools:
             "caching_enabled": caching_enabled,
             "allow_websocket_upgrade": allow_websocket_upgrade,
             "advanced_config": "",
+            "http2_support": http2_support,
+            "hsts_enabled": hsts_enabled,
+            "hsts_subdomains": hsts_subdomains,
             "meta": {},
             "locations": [],
         }
@@ -152,59 +169,22 @@ class ProxyHostTools:
             return {
                 "dry_run": True,
                 "steps": [
-                    dry_run_preview("POST", "/nginx/certificates", cert_payload),
+                    {**dry_run_preview("POST", "/nginx/certificates", redact_certificate_payload(cert_payload)), **notes},
                     dry_run_preview("POST", "/nginx/proxy-hosts", proxy_payload),
                 ],
             }
 
-        started = datetime.now(timezone.utc).replace(microsecond=0)
-        try:
-            certificate = self.client.post("/nginx/certificates", json=cert_payload)
-        except (NPMAPIError, NPMConnectionError) as exc:
-            recovered = None
-            if isinstance(exc, NPMTimeoutError):
-                try:
-                    candidates = SSLCertTools(self.client).list_certificates(domain=domain_names[0].rstrip("."))
-                    requested = {name.lower().rstrip(".") for name in domain_names}
-                    matches = []
-                    for candidate in candidates:
-                        if candidate.get("provider") != "letsencrypt" or {
-                            name.lower().rstrip(".") for name in candidate.get("domain_names", [])
-                        } != requested:
-                            continue
-                        try:
-                            created = datetime.fromisoformat(str(candidate.get("created_on")).replace("Z", "+00:00"))
-                        except ValueError:
-                            continue
-                        if created.tzinfo is None:
-                            created = created.replace(tzinfo=timezone.utc)
-                        if created >= started:
-                            matches.append(candidate)
-                    if len(matches) == 1:
-                        recovered = matches[0]
-                except (NPMAPIError, NPMConnectionError):
-                    pass
-            return {
-                "ok": False,
-                "failed_step": "create_certificate",
-                "error": str(exc),
-                "created_certificate": recovered,
-                "created_proxy_host": None,
-            }
+        return self.certs._run_issuance(
+            cert_payload, background, ctx, lambda certificate: self._deploy_proxy(proxy_payload, certificate),
+            force_new=force_new,
+        )
 
-        certificate_id = certificate.get("id") if isinstance(certificate, dict) else None
-        if type(certificate_id) is not int or certificate_id <= 0:
-            return {
-                "ok": False,
-                "failed_step": "create_certificate",
-                "error": "NPM did not return a certificate id",
-                "created_certificate": certificate,
-                "created_proxy_host": None,
-            }
-
+    def _deploy_proxy(self, proxy_payload: dict, certificate: dict) -> dict:
+        certificate_id = certificate["id"]
         proxy_payload["certificate_id"] = certificate_id
+        certificate_field = "reused_certificate" if certificate.get("reused") else "created_certificate"
         try:
-            proxy_host = self.client.post("/nginx/proxy-hosts", json=proxy_payload)
+            proxy_host = omit_fields(self.client.post("/nginx/proxy-hosts", json=proxy_payload), {"nginx_err"})
             host_id = proxy_host.get("id") if isinstance(proxy_host, dict) else None
             if type(host_id) is not int or host_id <= 0:
                 raise NPMAPIError("POST", "/nginx/proxy-hosts", 200, "NPM did not return a proxy host id")
@@ -213,14 +193,36 @@ class ProxyHostTools:
                 "ok": False,
                 "failed_step": "create_proxy_host",
                 "error": str(exc),
-                "created_certificate": certificate,
+                certificate_field: certificate,
+                **({"proxy_creation_uncertain": True} if isinstance(exc, NPMTimeoutError) else {}),
                 "created_proxy_host": None,
             }
 
+        try:
+            proxy_host = omit_fields(self.get_proxy_host(host_id), {"nginx_err"})
+        except (NPMAPIError, NPMConnectionError):
+            error = "Proxy host was saved but NPM deployment status could not be verified"
+        else:
+            online = (proxy_host.get("meta") or {}).get("nginx_online")
+            if online is True:
+                saved_certificate_id = proxy_host.get("certificate_id")
+                if (
+                    type(saved_certificate_id) is int and saved_certificate_id == certificate_id
+                    and proxy_host.get("ssl_forced") is True
+                ):
+                    return {"ok": True, "certificate": certificate, "proxy_host": proxy_host}
+                error = "NPM did not confirm the certificate assignment and HTTPS enforcement"
+            else:
+                error = (
+                    "NPM saved the proxy host but Nginx configuration failed"
+                    if online in (False, 0) else "NPM did not report proxy host deployment status"
+                )
         return {
-            "ok": True,
-            "certificate": certificate,
-            "proxy_host": proxy_host,
+            "ok": False,
+            "failed_step": "create_proxy_host",
+            "error": error,
+            certificate_field: certificate,
+            "created_proxy_host": proxy_host,
         }
 
     def update_proxy_host(
@@ -242,6 +244,7 @@ class ProxyHostTools:
         hsts_enabled: Annotated[Optional[bool], Field(description="Send the Strict-Transport-Security header. Omit to keep the current value.")] = None,
         hsts_subdomains: Annotated[Optional[bool], Field(description="Include subdomains in the HSTS policy. Omit to keep the current value.")] = None,
         locations: Annotated[Optional[list[dict]], Field(description="Custom locations with path, forward_scheme, forward_host, forward_port, and optional advanced_config. Omit to keep the current value.")] = None,
+        preserve_advanced_config: Annotated[bool, Field(description="Explicitly approve retaining existing hidden directives when changing their upstream.")] = False,
     ) -> dict:
         """Update writable settings on an existing proxy host by ID. Use this to change routing or options; use enable_proxy_host or disable_proxy_host for status only. NPM receives the merged writable host fields, without requesting a certificate. Returns the updated host object with its ID and current settings. Set dry_run=True to preview the exact request without changing NPM."""
         if locations is not None:
@@ -260,6 +263,30 @@ class ProxyHostTools:
         validate_optional_positive_id(access_list_id or None, "access_list_id")  # 0 detaches
         with resource_update_lock("proxy-hosts", id):
             existing = self.client.get(f"/nginx/proxy-hosts/{id}")
+            upstream = {"forward_scheme": forward_scheme, "forward_host": forward_host, "forward_port": forward_port}
+            if (
+                not preserve_advanced_config and advanced_config is None and existing.get("advanced_config")
+                and any(value is not None and value != existing.get(key) for key, value in upstream.items())
+            ):
+                raise ValueError("Changing the upstream requires explicit approval to preserve hidden advanced_config")
+            if locations is not None:
+                stored_locations = {
+                    row["path"]: row for row in existing.get("locations") or []
+                    if isinstance(row, dict) and isinstance(row.get("path"), str)
+                }
+                merged_locations = []
+                for row in locations:
+                    stored = stored_locations.get(row["path"], {})
+                    if (
+                        "advanced_config" not in row and stored.get("advanced_config")
+                        and not preserve_advanced_config
+                        and any(row[key] != stored.get(key) for key in upstream)
+                    ):
+                        raise ValueError("Changing a location upstream requires explicit approval to preserve hidden advanced_config")
+                    merged_locations.append(
+                        {"advanced_config": stored["advanced_config"], **row} if "advanced_config" in stored else row
+                    )
+                locations = merged_locations
             updates = {
                 k: v
                 for k, v in {
@@ -310,8 +337,8 @@ class ProxyHostTools:
             return self.client.post(f"/nginx/proxy-hosts/{id}/disable")
 
 
-def register_proxy_host_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool = False) -> None:
-    tools = ProxyHostTools(client)
+def register_proxy_host_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool = False, certs: SSLCertTools | None = None) -> None:
+    tools = ProxyHostTools(client, certs)
     register_tools(mcp, (
         tools.list_proxy_hosts,
         tools.get_proxy_host,

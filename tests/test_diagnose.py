@@ -188,7 +188,7 @@ def test_certificate_deployment_resource_is_read_only(monkeypatch, not_after, st
 
     context.wrap_socket.return_value.__enter__.return_value.getpeercert.side_effect = peer_cert
     monkeypatch.setattr("socket.create_connection", connect)
-    monkeypatch.setattr("ssl.create_default_context", lambda: context)
+    monkeypatch.setattr("ssl.create_default_context", lambda *, cafile: context)
     npm = MagicMock()
     npm.get.return_value = {"domain_names": ["*.example.com"], "expires_on": "2026-10-25 00:00:00"}
     mcp = FastMCP("test")
@@ -229,7 +229,7 @@ def test_certificate_deployment_surfaces_verification_failure(monkeypatch, tools
     error.verify_message = "certificate has expired"
     context.wrap_socket.side_effect = error
     monkeypatch.setattr("socket.create_connection", connect)
-    monkeypatch.setattr("ssl.create_default_context", lambda: context)
+    monkeypatch.setattr("ssl.create_default_context", lambda *, cafile: context)
 
     assert tools.get_certificate_deployment(10, "example.com") == {"status": "domain_not_covered"}
     connect.assert_not_called()
@@ -273,3 +273,40 @@ def test_metrics_publish_configured_expiry_with_http_auth(client):
     response = http.get("/metrics", headers=headers)
     assert response.status_code == 503
     assert "private failure detail" not in response.text
+
+
+def test_certificate_deployment_probe_settings(monkeypatch, tools, data):
+    monkeypatch.setenv("NPM_TLS_PROBE_HOST", "npm-edge.test")
+    monkeypatch.setenv("NPM_TLS_PROBE_PORT", "8443")
+    monkeypatch.setenv("NPM_TLS_PROBE_CAFILE", "/operator/ca.pem")
+    data["/nginx/certificates/10"] = data["/nginx/certificates"][0]
+    connect = MagicMock(side_effect=OSError)
+    context_factory = MagicMock()
+    monkeypatch.setattr("socket.create_connection", connect)
+    monkeypatch.setattr("ssl.create_default_context", context_factory)
+    assert tools.get_certificate_deployment(10, "app.example.com")["status"] == "tls_connection_failed"
+    context_factory.assert_called_once_with(cafile="/operator/ca.pem")
+    connect.assert_called_once_with(("npm-edge.test", 8443), timeout=5)
+    for port in ("65536", "0", "not-a-port"):
+        monkeypatch.setenv("NPM_TLS_PROBE_PORT", port)
+        with pytest.raises(ValueError):
+            tools.get_certificate_deployment(10, "app.example.com")
+
+
+@pytest.mark.parametrize(("directive", "address", "earlier_deny", "users", "satisfy_any", "ineffective"), [
+    ("allow", "all", False, False, False, True),
+    ("allow", "all", False, True, False, False),
+    ("allow", "0.0.0.0/0", False, True, True, True),
+    ("allow", "::/0", False, False, False, True),
+    ("allow", "all", True, False, False, False),
+])
+def test_exposure_access_rule_order(directive, address, earlier_deny, users, satisfy_any, ineffective):
+    from nginx_proxy_manager_mcp.tools.diagnose import _ineffective_access_list
+
+    deny = {"directive": "deny", "address": "1.2.3.4"}
+    allow = {"directive": directive, "address": address}
+    assert _ineffective_access_list({
+        "items": [{"username": "user"}] if users else [],
+        "clients": [deny, allow] if earlier_deny else [allow, deny],
+        "satisfy_any": satisfy_any,
+    }) is ineffective

@@ -23,7 +23,7 @@ from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.proxy_hosts import ProxyHostTools
 from nginx_proxy_manager_mcp.tools.redirection_hosts import RedirectionHostTools
 from nginx_proxy_manager_mcp.tools.ssl_certs import SSLCertTools
-from nginx_proxy_manager_mcp.validation import validate_domain_names, validate_host
+from nginx_proxy_manager_mcp.validation import validate_domain_names, validate_host, validate_port
 
 
 def _now() -> datetime:
@@ -48,12 +48,17 @@ def _matches(domain: str, names: list[str], *, route: bool = False) -> bool:
 
 def _ineffective_access_list(access_list: dict) -> bool:
     rules = [rule for rule in access_list.get("clients") or [] if isinstance(rule, dict)]
-    return (
-        not access_list.get("items") and not any(rule.get("directive") == "deny" for rule in rules)
-    ) or (
-        bool(access_list.get("satisfy_any"))
-        and any(rule.get("directive") == "allow" and rule.get("address") == "all" for rule in rules)
-    )
+    has_users = bool(access_list.get("items"))
+    if not rules:
+        return not has_users
+    if has_users and not access_list.get("satisfy_any"):
+        return False
+    for rule in rules:
+        if rule.get("directive") == "deny":
+            break
+        if rule.get("directive") == "allow" and rule.get("address") in ("all", "0.0.0.0/0", "::/0"):
+            return True
+    return False
 
 
 class DiagnoseTools:
@@ -73,6 +78,7 @@ class DiagnoseTools:
         if not target:
             raise ValueError("Certificate deployment checks require NPM_TLS_PROBE_HOST")
         validate_host(target, "NPM_TLS_PROBE_HOST")
+        port = validate_port(int(os.environ.get("NPM_TLS_PROBE_PORT", "443")), "NPM_TLS_PROBE_PORT")
         validate_domain_names([domain])
         if domain.startswith("*."):
             raise ValueError("Use a concrete TLS hostname")
@@ -87,8 +93,8 @@ class DiagnoseTools:
 
         result: dict[str, Any] = {"configured_expires_on": configured.isoformat()}
         try:
-            context = ssl.create_default_context()
-            with socket.create_connection((target, 443), timeout=5) as connection:
+            context = ssl.create_default_context(cafile=os.environ.get("NPM_TLS_PROBE_CAFILE") or None)
+            with socket.create_connection((target, port), timeout=5) as connection:
                 with context.wrap_socket(connection, server_hostname=domain) as tls:
                     expiry = (tls.getpeercert() or {}).get("notAfter")
                     leaf = tls.getpeercert(binary_form=True)

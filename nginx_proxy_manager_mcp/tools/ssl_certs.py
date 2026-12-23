@@ -1,5 +1,14 @@
 from __future__ import annotations
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from datetime import datetime, timezone
+from functools import partial
+from threading import Lock
 from typing import Annotated, Optional, TYPE_CHECKING
+from uuid import uuid4
+
+from anyio import from_thread
+from fastmcp import Context
 
 from pydantic import Field, StrictInt
 
@@ -7,6 +16,7 @@ if TYPE_CHECKING:
     from fastmcp import FastMCP
     from nginx_proxy_manager_mcp.npm_client import NPMClient
 
+from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMConnectionError, NPMTimeoutError
 from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.filters import filter_items
 from nginx_proxy_manager_mcp.tools.payloads import letsencrypt_payload, redact_certificate_payload
@@ -14,9 +24,127 @@ from nginx_proxy_manager_mcp.tools.previews import dry_run_preview
 from nginx_proxy_manager_mcp.validation import validate_domain_names, validate_email, validate_positive_id
 
 
+def _domains(names: list[str]) -> frozenset[str]:
+    return frozenset(name.lower().rstrip(".") for name in names)
+
+
 class SSLCertTools:
     def __init__(self, client: NPMClient) -> None:
         self.client = client
+        self._guard = Lock()
+        self._issuing: set[frozenset[str]] = set()
+        self._jobs: dict[str, tuple[Future[dict], list[str]]] = {}
+        self._workers = ThreadPoolExecutor(max_workers=4)
+
+    def _run_issuance(
+        self, payload: dict, background: bool, ctx: Context | None,
+        finish: Callable[[dict], dict] | None = None,
+    ) -> dict:
+        domains = _domains(payload["domain_names"])
+        steps = ["create_certificate"]
+
+        def run() -> dict:
+            try:
+                certificate = self._issue_certificate(payload, domains)
+                if finish is None or certificate.get("ok") is False:
+                    return certificate
+                with self._guard:
+                    steps.append("create_proxy_host")
+                return finish(certificate)
+            finally:
+                with self._guard:
+                    self._issuing.remove(domains)
+
+        with self._guard:
+            if domains in self._issuing:
+                return {"ok": False, "error": "issuance already in progress"}
+            if len(self._issuing) >= 4:
+                return {"ok": False, "error": "certificate issuance is at capacity"}
+            self._issuing.add(domains)
+            if background or ctx is not None:
+                try:
+                    future = self._workers.submit(run)
+                except RuntimeError:
+                    self._issuing.remove(domains)
+                    raise
+                if background:
+                    job_id = uuid4().hex
+                    self._jobs[job_id] = (future, steps)
+                    while len(self._jobs) > 32:
+                        oldest_finished = next(key for key, (job, _) in self._jobs.items() if job.done())
+                        del self._jobs[oldest_finished]
+                    return {"ok": True, "job_id": job_id, "status": "running"}
+
+        if ctx is None:
+            return run()
+        progress = 0
+        while not wait([future], timeout=5).done:
+            progress += 1
+            from_thread.run(partial(ctx.report_progress, progress, message="Waiting for NPM certificate workflow"))
+        return future.result()
+
+    def get_certificate_job(
+        self, job_id: Annotated[str, Field(description="Job ID returned by a background certificate request.")],
+    ) -> dict:
+        """Get the current step or final result of a background certificate job. Poll with the ID returned by a certificate creation tool started with background=True. Returns completed steps and the final certificate or proxy creation result when available."""
+        with self._guard:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return {"ok": False, "error": "certificate job not found"}
+            future, stages = job
+            steps = list(stages)
+            if not future.done():
+                return {"status": "running", "step": steps[-1], "completed_steps": steps[:-1]}
+        try:
+            result = future.result()
+        except Exception:
+            result = {"ok": False, "error": "certificate workflow failed"}
+        if result.get("ok") is False:
+            return {"status": "failed", "step": result.get("failed_step", steps[-1]), "completed_steps": steps[:-1], "result": result}
+        return {"status": "succeeded", "completed_steps": steps, "result": result}
+
+    def _issue_certificate(self, payload: dict, domains: frozenset[str]) -> dict:
+        previous_ids: set[int] | None = None
+        try:
+            certificates = self.list_certificates()
+            previous_ids = {cert["id"] for cert in certificates}
+            for cert in certificates:
+                if cert.get("provider") != "letsencrypt" or _domains(cert.get("domain_names") or []) != domains:
+                    continue
+                try:
+                    expiry = datetime.fromisoformat(cert["expires_on"].replace("Z", "+00:00"))
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    continue
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=timezone.utc)
+                if expiry > datetime.now(timezone.utc):
+                    return {**cert, "reused": True}
+            certificate = self.client.post("/nginx/certificates", json=payload)
+            certificate_id = certificate.get("id") if isinstance(certificate, dict) else None
+            if type(certificate_id) is not int or certificate_id <= 0:
+                return self._issuance_failure("NPM did not return a certificate id", certificate)
+            return certificate
+        except (NPMAPIError, NPMConnectionError) as exc:
+            recovered = None
+            if isinstance(exc, NPMTimeoutError) and previous_ids is not None:
+                try:
+                    matches = [
+                        cert for cert in self.list_certificates()
+                        if cert["id"] not in previous_ids and cert.get("provider") == "letsencrypt"
+                        and _domains(cert.get("domain_names") or []) == domains
+                    ]
+                    if len(matches) == 1:
+                        recovered = matches[0]
+                except (NPMAPIError, NPMConnectionError):
+                    pass
+            return self._issuance_failure(str(exc), recovered)
+
+    @staticmethod
+    def _issuance_failure(error: str, certificate: dict | None) -> dict:
+        return {
+            "ok": False, "failed_step": "create_certificate", "error": error,
+            "created_certificate": certificate, "created_proxy_host": None,
+        }
 
     def list_certificates(
         self,
@@ -45,6 +173,8 @@ class SSLCertTools:
         dns_provider_credentials: Annotated[Optional[str], Field(description="Credentials file contents for the DNS plugin, for example 'dns_cloudflare_api_token = ...'. Only with dns_challenge=True. The MCP server removes credentials from NPM responses and redacts them in dry-run previews.")] = None,
         propagation_seconds: Annotated[Optional[StrictInt], Field(description="Seconds to wait for DNS propagation before validation; omit for the plugin default. Only with dns_challenge=True.")] = None,
         dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
+        background: Annotated[bool, Field(description="Return a job ID immediately; poll with get_certificate_job.")] = False,
+        ctx: Context = None,  # type: ignore[assignment]
     ) -> dict:
         """Request a new Let's Encrypt certificate for the supplied domains, over HTTP-01 by default or DNS-01 with dns_challenge=True (required for wildcards). Use this when a certificate is needed without creating a proxy host; create_proxy_host_with_letsencrypt also creates an HTTPS-forced host. This sends a certificate request to NPM and may contact Let's Encrypt. Returns the certificate object with its ID, domains, and status. Set dry_run=True to preview the exact request without changing NPM."""
         validate_domain_names(domain_names)
@@ -56,7 +186,7 @@ class SSLCertTools:
         )
         if dry_run:
             return {**dry_run_preview("POST", "/nginx/certificates", redact_certificate_payload(payload)), **notes}
-        return self.client.post("/nginx/certificates", json=payload)
+        return self._run_issuance(payload, background, ctx)
 
     def get_certificate(self, id: Annotated[StrictInt, Field(description="ID of the certificate, from list_certificates.")]) -> dict:
         """Fetch one certificate by ID, including provider, domain names, expiry and meta. Use this for one certificate's details; use list_certificates to find IDs and find_host_by_domain to see which hosts use it. This is read-only and omits DNS provider credentials and private keys. Returns the NPM certificate object."""
@@ -78,11 +208,12 @@ class SSLCertTools:
         return self.client.post(f"/nginx/certificates/{id}/renew")
 
 
-def register_ssl_cert_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool = False) -> None:
-    tools = SSLCertTools(client)
+def register_ssl_cert_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool = False, tools: SSLCertTools | None = None) -> None:
+    tools = tools or SSLCertTools(client)
     register_tools(mcp, (
         tools.list_certificates,
         tools.get_certificate,
+        tools.get_certificate_job,
         tools.create_letsencrypt_cert,
         tools.delete_certificate,
         tools.renew_certificate,

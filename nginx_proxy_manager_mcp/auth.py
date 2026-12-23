@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import re
 import secrets
 from collections.abc import Awaitable, Callable
 
@@ -8,6 +10,9 @@ from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
 from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMClient, NPMConnectionError
+
+_LOGGER = logging.getLogger(__name__)
+_LOOPBACK_AUTHORITY = re.compile(rb"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?")
 
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
@@ -25,7 +30,12 @@ class HTTPAllowlistMiddleware:
             headers = scope.get("headers", [])
             hosts = [value.lower() for key, value in headers if key.lower() == b"host"]
             origins = [value.lower() for key, value in headers if key.lower() == b"origin"]
-            if len(hosts) != 1 or hosts[0] not in self.hosts or (
+            host_allowed = len(hosts) == 1 and (
+                hosts[0] in self.hosts or _LOOPBACK_AUTHORITY.fullmatch(hosts[0])
+            )
+            if not host_allowed:
+                _LOGGER.debug("Rejected MCP Host %r", hosts)
+            if not host_allowed or (
                 origins and (len(origins) != 1 or origins[0] not in self.origins)
             ):
                 await JSONResponse({"error": "forbidden"}, status_code=403)(scope, receive, send)

@@ -15,7 +15,7 @@ from nginx_proxy_manager_mcp.tools.access_lists import register_access_list_tool
 from nginx_proxy_manager_mcp.tools.diagnose import register_diagnose_tools
 from nginx_proxy_manager_mcp.tools.proxy_hosts import register_proxy_host_tools
 from nginx_proxy_manager_mcp.tools.redirection_hosts import register_redirection_host_tools
-from nginx_proxy_manager_mcp.tools.ssl_certs import register_ssl_cert_tools
+from nginx_proxy_manager_mcp.tools.ssl_certs import SSLCertTools, register_ssl_cert_tools
 from nginx_proxy_manager_mcp.tools.streams import register_stream_tools
 
 
@@ -79,8 +79,9 @@ def get_http_middleware(host: str, port: int) -> list[Middleware]:
 
 
 def register_all(mcp: FastMCP, client: NPMClient, read_only: bool) -> None:
-    register_proxy_host_tools(mcp, client, read_only=read_only)
-    register_ssl_cert_tools(mcp, client, read_only=read_only)
+    certs = SSLCertTools(client)
+    register_proxy_host_tools(mcp, client, read_only=read_only, certs=certs)
+    register_ssl_cert_tools(mcp, client, read_only=read_only, tools=certs)
     register_access_list_tools(mcp, client, read_only=read_only)
     register_redirection_host_tools(mcp, client, read_only=read_only)
     register_stream_tools(mcp, client, read_only=read_only)

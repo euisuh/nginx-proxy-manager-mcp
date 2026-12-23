@@ -66,8 +66,9 @@ def test_concurrent_401s_refresh_once(monkeypatch):
         assert request.headers["Authorization"] == "Bearer new-token"
         return httpx.Response(200, json=[])
 
-    with NPMClient() as client, httpx.Client(transport=httpx.MockTransport(respond)) as http:
-        monkeypatch.setattr(client._http, "request", http.request)
+    http = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: http(transport=httpx.MockTransport(respond)))
+    with NPMClient() as client:
         client.token = "expired"
         with ThreadPoolExecutor(max_workers=2) as workers:
             requests = [workers.submit(client.get, "/nginx/proxy-hosts") for _ in range(2)]
@@ -353,7 +354,8 @@ def test_directive_write_errors_hide_upstream_body(endpoint, payload):
     assert "upstream marker" not in str(error.value)
 
 
-def test_deadline_stops_trickling_response(monkeypatch):
+@pytest.mark.parametrize("explicit_timeout", [True, False])
+def test_deadline_stops_trickling_response(monkeypatch, explicit_timeout):
     class TickStream(httpx.AsyncByteStream):
         closed = False
 
@@ -369,17 +371,26 @@ def test_deadline_stops_trickling_response(monkeypatch):
     http = httpx.AsyncClient
     transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
     monkeypatch.setattr(httpx, "AsyncClient", lambda: http(transport=transport))
+    if not explicit_timeout:
+        real_wait_for = asyncio.wait_for
+
+        async def short_wait_for(awaitable, timeout):
+            assert 0 < timeout <= 30
+            return await real_wait_for(awaitable, timeout=0.08)
+
+        monkeypatch.setattr(asyncio, "wait_for", short_wait_for)
     client = NPMClient()
     client.token = "jwt"
     with pytest.raises(NPMTimeoutError):
-        client.get("/nginx/proxy-hosts", timeout=0.08)
+        client.get("/nginx/proxy-hosts", **({"timeout": 0.08} if explicit_timeout else {}))
     assert stream.closed
 
 
+@pytest.mark.parametrize("kwargs", [{}, {"timeout": 5}])
 @respx.mock
-def test_deadline_request_rejects_oversize_response():
+def test_request_rejects_oversize_response(kwargs):
     respx.get("http://npm.test/api/nginx/proxy-hosts").respond(200, content=b" " * (8 * 1024 * 1024 + 1))
     client = NPMClient()
     client.token = "jwt"
     with pytest.raises(NPMConnectionError, match="exceeds 8 MiB"):
-        client.get("/nginx/proxy-hosts", timeout=5)
+        client.get("/nginx/proxy-hosts", **kwargs)

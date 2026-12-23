@@ -217,3 +217,13 @@ def test_create_letsencrypt_cert_wildcard_over_http_is_rejected(tools, client):
     with pytest.raises(ValueError, match="wildcard"):
         tools.create_letsencrypt_cert(domain_names=["*.example.com"])
     client.post.assert_not_called()
+
+
+def test_create_does_not_reuse_expired_or_custom_certificate(tools, client):
+    client.get.return_value = [
+        {"id": 1, "domain_names": ["example.com"], "provider": "letsencrypt", "expires_on": "2000-01-01"},
+        {"id": 2, "domain_names": ["example.com"], "provider": "other", "expires_on": "2099-01-01"},
+    ]
+    client.post.return_value = {"id": 3}
+    assert tools.create_letsencrypt_cert(["example.com"]) == {"id": 3}
+    client.post.assert_called_once()

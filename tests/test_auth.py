@@ -108,6 +108,10 @@ def test_malformed_bearer_header_returns_401():
 
 @pytest.mark.parametrize(("headers", "status"), [
     ([(b"host", b"localhost:8000")], 200),
+    ([(b"host", b"localhost:9000")], 200),
+    ([(b"host", b"127.0.0.1:9000")], 200),
+    ([(b"host", b"[::1]:9000")], 200),
+    ([(b"host", b"localhost:9000.evil.test")], 403),
     ([(b"host", b"[::1]:8000"), (b"origin", b"http://[::1]:8000")], 200),
     ([(b"host", b"mcp.example.com"), (b"origin", b"https://ui.example.com")], 200),
     ([(b"host", b"unlisted.example")], 403),

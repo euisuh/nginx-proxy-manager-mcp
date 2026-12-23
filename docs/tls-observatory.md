@@ -21,7 +21,7 @@ npm_certificate_expiry_timestamp_seconds - time() < 14 * 24 * 60 * 60
 
 ## Compare with deployed certificates
 
-Set `NPM_TLS_PROBE_HOST` to the NPM TLS listener hostname or IP reachable by the MCP server, such as `app` on the bundled Compose network. Read `npm://certs/deployment/42/app.example.com` with an MCP client after renewal. The resource works in read-only mode and uses the requested domain for TLS SNI and hostname verification. Trust comes from the server’s default CA store.
+Set `NPM_TLS_PROBE_HOST` to the NPM TLS listener hostname or IP reachable by the MCP server, such as `app` on the bundled Compose network. Read `npm://certs/deployment/42/app.example.com` with an MCP client after renewal. The resource works in read-only mode and uses the requested domain for TLS SNI and hostname verification. The probe uses port 443 by default. Set `NPM_TLS_PROBE_PORT` for a mapped listener port. The default CA store provides trust unless you set `NPM_TLS_PROBE_CAFILE` to a PEM CA bundle available to the MCP server.
 
 `expiry_matches` means the served leaf passed TLS verification and has the same expiry as the selected NPM record. `served_expires_earlier` can indicate a certificate that has yet to be deployed, and `served_expires_later` can indicate a different active certificate. Use the returned `served_sha256` to identify the verified leaf. Call `get_certificate_deployment` with `certificate_id`, `domain`, and `expected_sha256` (64 hex digits from your trusted copy of the intended leaf) to get a `fingerprint_matches` result alongside the expiry comparison. `certificate_unverified` reports a TLS verification failure such as an expired leaf or an untrusted chain. The resource performs checks on demand and never renews certificates.
 

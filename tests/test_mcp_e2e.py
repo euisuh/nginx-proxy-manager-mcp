@@ -39,6 +39,7 @@ def call(tool, args, read_only=False):
 
 
 def test_wildcard_dns_certificate_end_to_end(npm):
+    npm.get(f"{NPM}/nginx/certificates").respond(200, json=[])
     route = npm.post(f"{NPM}/nginx/certificates").mock(
         return_value=httpx.Response(201, json={"id": 9, "provider": "letsencrypt"}),
     )
@@ -395,7 +396,8 @@ def test_exposure_report_groups_routes_and_flags_access_list_findings(npm):
     assert protected["locations"] == [{"path": "/api", "forward_host": "worker"}]
     assert missing["findings"] == ["access_list_missing"]
     assert disabled["findings"] == protected["findings"] == restricted["findings"] == []
-    assert empty["findings"] == allow_all["findings"] == allow_only["findings"] == ["access_list_ineffective"]
+    assert empty["findings"] == allow_all["findings"] == ["access_list_ineffective"]
+    assert allow_only["findings"] == []
     assert unattached["findings"] == ["enabled_without_access_list"]
     assert report["redirection_hosts"][0]["findings"] == []
     assert report["redirection_hosts"][0]["forward_domain_name"] == "target.test"
@@ -418,6 +420,7 @@ def test_combined_wildcard_dns_options_and_preview(npm):
     npm.get(f"{NPM}/nginx/certificates").respond(200, json=[])
     cert = npm.post(f"{NPM}/nginx/certificates").respond(201, json={"id": 3})
     proxy = npm.post(f"{NPM}/nginx/proxy-hosts").respond(201, json={"id": 4})
+    npm.get(f"{NPM}/nginx/proxy-hosts/4").respond(200, json={"id": 4, "meta": {"nginx_online": True}})
     preview = call("create_proxy_host_with_letsencrypt", {**args, "dry_run": True}).data
     assert "dns-sentinel" not in str(preview)
     assert not cert.called and not proxy.called
@@ -442,3 +445,139 @@ def test_certificate_preview_when_version_probe_is_unavailable(npm, combined):
     assert "version unknown" in preview["note"]
     assert preview["json"]["meta"] == {"dns_challenge": False}
     assert not cert.called
+
+
+@pytest.mark.parametrize("location", [False, True])
+def test_proxy_update_requires_approval_to_transfer_hidden_config(npm, location):
+    import json
+
+    url = f"{NPM}/nginx/proxy-hosts/1"
+    upstream = {"forward_scheme": "http", "forward_host": "old", "forward_port": 80}
+    old = {**upstream, "advanced_config": "# hidden"}
+    new = {**upstream, "forward_host": "new"}
+    stored = {"id": 1, "locations": [{"path": "/api", **old}]} if location else {"id": 1, **old}
+    changes = {"locations": [{"path": "/api", **new}]} if location else new
+    npm.get(url).respond(200, json=stored)
+    update = npm.put(url).respond(200, json={"id": 1})
+
+    for dry_run in (False, True):
+        with pytest.raises(ToolError, match="explicit approval"):
+            call("update_proxy_host", {"id": 1, **changes, "dry_run": dry_run})
+    assert not update.called
+
+    call("update_proxy_host", {"id": 1, **changes, "preserve_advanced_config": True})
+    sent = json.loads(update.calls.last.request.content)
+    target = sent["locations"][0] if location else sent
+    assert target["advanced_config"] == "# hidden"
+    assert target["forward_host"] == "new"
+
+
+def test_combined_proxy_reports_saved_but_offline_host(npm):
+    npm.get(f"{NPM}/nginx/certificates").respond(200, json=[])
+    npm.post(f"{NPM}/nginx/certificates").respond(201, json={"id": 9})
+    npm.post(f"{NPM}/nginx/proxy-hosts").respond(201, json={"id": 4})
+    npm.get(f"{NPM}/nginx/proxy-hosts/4").respond(200, json={
+        "id": 4, "meta": {"nginx_online": False, "nginx_err": "hidden config"},
+    })
+    result = call("create_proxy_host_with_letsencrypt", {
+        "domain_names": ["a.example.com"], "forward_scheme": "http",
+        "forward_host": "app", "forward_port": 80,
+    }).data
+    assert result["ok"] is False
+    assert result["failed_step"] == "create_proxy_host"
+    assert result["created_certificate"]["id"] == 9
+    assert result["created_proxy_host"] == {"id": 4, "meta": {"nginx_online": False}}
+
+
+def test_certificate_job_survives_disconnect_and_prevents_duplicate_order(npm):
+    from threading import Event
+
+    started, release = Event(), Event()
+    cert = {
+        "id": 9, "provider": "letsencrypt", "domain_names": ["A.example.com", "b.example.com."],
+        "expires_on": "2099-01-01T00:00:00Z",
+    }
+    certificates = []
+
+    def issue(request):
+        started.set()
+        assert release.wait(5)
+        certificates.append(cert)
+        return httpx.Response(201, json=cert)
+
+    npm.get(f"{NPM}/nginx/certificates").mock(side_effect=lambda _: httpx.Response(200, json=certificates))
+    order = npm.post(f"{NPM}/nginx/certificates").mock(side_effect=issue)
+    npm.post(f"{NPM}/nginx/proxy-hosts").respond(201, json={"id": 4})
+    npm.get(f"{NPM}/nginx/proxy-hosts/4").respond(200, json={"id": 4, "meta": {"nginx_online": True}})
+    mcp = FastMCP("jobs")
+    register_all(mcp, NPMClient(), read_only=False)
+    args = {"domain_names": ["a.example.com", "b.example.com"]}
+    combined = "create_proxy_host_with_letsencrypt"
+
+    async def run():
+        async with Client(mcp) as first:
+            job = (await first.call_tool(combined, {
+                **args, "forward_host": "app", "forward_port": 80, "forward_scheme": "http",
+                "background": True,
+            })).data
+        assert await asyncio.to_thread(started.wait, 3)
+        async with Client(mcp) as second:
+            status_args = {"job_id": job["job_id"]}
+            running = (await second.call_tool("get_certificate_job", status_args)).data
+            assert running == {"status": "running", "step": "create_certificate", "completed_steps": []}
+            duplicate = (await second.call_tool("create_letsencrypt_cert", {
+                "domain_names": ["B.EXAMPLE.COM", "a.example.com."],
+            })).data
+            assert duplicate == {"ok": False, "error": "issuance already in progress"}
+            release.set()
+
+            async def poll():
+                while True:
+                    status = (await second.call_tool("get_certificate_job", status_args)).data
+                    if status["status"] != "running":
+                        return status
+                    await asyncio.sleep(0.01)
+
+            final = await asyncio.wait_for(poll(), 3)
+            assert final["status"] == "succeeded"
+            assert final["completed_steps"] == ["create_certificate", "create_proxy_host"]
+            assert final["result"]["proxy_host"]["id"] == 4
+            reused = (await second.call_tool("create_letsencrypt_cert", args)).data
+            assert reused == {**cert, "reused": True}
+            assert order.call_count == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+
+
+def test_synchronous_certificate_progress_notification(npm, monkeypatch):
+    from concurrent.futures import wait
+    from threading import Event
+
+    heartbeat = Event()
+    npm.get(f"{NPM}/nginx/certificates").respond(200, json=[])
+
+    def issue(request):
+        assert heartbeat.wait(3)
+        return httpx.Response(201, json={"id": 9})
+
+    npm.post(f"{NPM}/nginx/certificates").mock(side_effect=issue)
+    monkeypatch.setattr("nginx_proxy_manager_mcp.tools.ssl_certs.wait", lambda futures, timeout: wait(futures, 0.05))
+    mcp = FastMCP("progress")
+    register_all(mcp, NPMClient(), read_only=False)
+
+    async def progress(progress, total, message):
+        assert progress >= 1
+        assert message == "Waiting for NPM certificate workflow"
+        heartbeat.set()
+
+    async def run():
+        async with Client(mcp) as client:
+            result = await client.call_tool(
+                "create_letsencrypt_cert", {"domain_names": ["a.example.com"]}, progress_handler=progress,
+            )
+            assert result.data == {"id": 9}
+
+    asyncio.run(run())

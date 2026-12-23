@@ -21,7 +21,7 @@ classifiers = [
 ]
 dependencies = [
   # Newer releases can include raw tool inputs in validation errors and logs.
-  "fastmcp==3.2.4",
+  "fastmcp==4.1.8",
   "httpx>=0.28.1,<1",
 ]
 

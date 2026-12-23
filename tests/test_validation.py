@@ -121,3 +121,10 @@ def test_validate_stream_protocols_requires_tcp_or_udp():
     validate_stream_protocols(False, True)
     with pytest.raises(ValueError):
         validate_stream_protocols(False, False)
+
+
+def test_email_length_is_bounded():
+    from nginx_proxy_manager_mcp.validation import validate_email
+
+    with pytest.raises(ValueError, match="email must be a valid email address"):
+        validate_email("user@" + "a." * 4096)

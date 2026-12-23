@@ -140,19 +140,19 @@ def test_create_access_list_redacts_preview_and_response(npm):
 
 
 def test_certificate_timeout_recovers_matching_record(npm):
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     cert = {
         "id": 9, "provider": "letsencrypt", "domain_names": ["a.example.com"],
     }
 
     def create_then_timeout(request):
-        cert["created_on"] = datetime.now(timezone.utc).isoformat()
+        cert["created_on"] = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
         raise httpx.ReadTimeout("slow ACME", request=request)
 
     post = npm.post(f"{NPM}/nginx/certificates").mock(side_effect=create_then_timeout)
     npm.get(f"{NPM}/nginx/certificates").mock(side_effect=lambda request: httpx.Response(
-        200, json=[cert, {**cert, "id": 8, "created_on": "2020-01-01 00:00:00"}],
+        200, json=[{**cert, "id": 8}, *([cert] if "created_on" in cert else [])],
     ))
     proxy = npm.post(f"{NPM}/nginx/proxy-hosts")
     result = call("create_proxy_host_with_letsencrypt", {
@@ -168,6 +168,7 @@ def test_certificate_timeout_recovers_matching_record(npm):
 
 @pytest.mark.parametrize(("status", "payload"), [(302, None), (200, {}), (200, {"id": True})])
 def test_combined_proxy_creation_requires_valid_id(npm, status, payload):
+    npm.get(f"{NPM}/nginx/certificates").respond(200, json=[])
     npm.post(f"{NPM}/nginx/certificates").respond(201, json={"id": 9})
     npm.post(f"{NPM}/nginx/proxy-hosts").mock(return_value=httpx.Response(status, json=payload))
     result = call("create_proxy_host_with_letsencrypt", {
@@ -293,3 +294,113 @@ def test_certificate_tools_omit_private_material(npm, tool, args):
     if tool != "get_certificate":
         result = result[0]
     assert result["meta"] == {"keep": True}
+
+@pytest.mark.parametrize(("tool", "args"), [
+    ("create_letsencrypt_cert", {"domain_names": ["test.example"], "dns_provider_credentials": {"value": "dns-sentinel"}}),
+    ("create_access_list", {"name": "test", "items": {"password": "password-sentinel"}}),
+])
+def test_validation_errors_hide_inputs_from_client_and_logs(npm, caplog, capsys, tool, args):
+    with pytest.raises(ToolError, match="Invalid tool arguments") as exc:
+        call(tool, args)
+    logs = caplog.text + capsys.readouterr().err
+    assert "Error calling tool" in logs
+    for output in (str(exc.value), logs):
+        assert "sentinel" not in output
+        assert "input_value" not in output
+
+
+@pytest.mark.parametrize("kind", ["proxy", "redirection"])
+def test_advanced_config_is_private_in_outputs_but_preserved_in_updates(npm, kind):
+    import json
+
+    root = f"{NPM}/nginx/{kind}-hosts"
+    secret = "# authorization sentinel"
+    stored = {"id": 1, "advanced_config": secret}
+    if kind == "proxy":
+        stored["locations"] = [{"path": "/api", "advanced_config": secret}]
+    npm.get(root).respond(200, json=[stored])
+    npm.get(f"{root}/1").respond(200, json=stored)
+    update = npm.put(f"{root}/1").respond(200, json=stored)
+
+    assert secret not in str(call(f"list_{kind}_hosts", {}, read_only=True).data)
+    assert secret not in str(call(f"get_{kind}_host", {"id": 1}, read_only=True).data)
+    assert secret not in str(call(f"update_{kind}_host", {"id": 1, "dry_run": True}).data)
+    assert not update.called
+    assert secret not in str(call(f"update_{kind}_host", {"id": 1}).data)
+    assert json.loads(update.calls.last.request.content) == {k: v for k, v in stored.items() if k != "id"}
+
+
+def test_exposure_report_groups_routes_and_flags_access_list_findings(npm):
+    npm.get(f"{NPM}/nginx/access-lists").respond(200, json=[{"id": 3, "name": "LAN", "items": [{"password": "secret"}]}])
+    npm.get(f"{NPM}/nginx/proxy-hosts").respond(200, json=[
+        {"id": 1, "enabled": True, "domain_names": ["app.test"], "access_list_id": 3,
+         "locations": [{"path": "/api", "forward_host": "worker", "advanced_config": "private"}]},
+        {"id": 2, "enabled": True, "access_list_id": 7},
+        {"id": 3, "enabled": False, "access_list_id": 0},
+    ])
+    npm.get(f"{NPM}/nginx/redirection-hosts").respond(200, json=[
+        {"id": 4, "enabled": True, "forward_domain_name": "target.test"},
+    ])
+    npm.get(f"{NPM}/nginx/streams").respond(200, json=[
+        {"id": 5, "enabled": True, "incoming_port": 9022, "forwarding_port": 22, "tcp_forwarding": True},
+    ])
+    import json
+
+    mcp = FastMCP("exposure-test")
+    register_all(mcp, NPMClient(), read_only=True)
+
+    async def read_report():
+        async with Client(mcp) as client:
+            blocks = await client.read_resource("npm://exposure")
+            return json.loads(blocks[0].text)
+
+    report = asyncio.run(read_report())
+    protected, missing, disabled = report["proxy_hosts"]
+    assert protected["access_list_name"] == "LAN"
+    assert protected["locations"] == [{"path": "/api", "forward_host": "worker"}]
+    assert missing["findings"] == ["access_list_missing"]
+    assert disabled["findings"] == []
+    assert report["redirection_hosts"][0]["forward_domain_name"] == "target.test"
+    stream = report["streams"][0]
+    assert stream["incoming_port"] == 9022 and stream["forwarding_port"] == 22
+    assert stream["findings"] == ["enabled_without_access_list"]
+    assert "password" not in str(report)
+
+
+def test_combined_wildcard_dns_options_and_preview(npm):
+    import json
+
+    args = {
+        "domain_names": ["*.example.com"], "forward_scheme": "http",
+        "forward_host": "app", "forward_port": 80, "dns_challenge": True,
+        "dns_provider": "cloudflare", "dns_provider_credentials": "dns-sentinel",
+        "propagation_seconds": 30, "http2_support": True, "hsts_enabled": True,
+        "hsts_subdomains": True,
+    }
+    npm.get(f"{NPM}/nginx/certificates").respond(200, json=[])
+    cert = npm.post(f"{NPM}/nginx/certificates").respond(201, json={"id": 3})
+    proxy = npm.post(f"{NPM}/nginx/proxy-hosts").respond(201, json={"id": 4})
+    preview = call("create_proxy_host_with_letsencrypt", {**args, "dry_run": True}).data
+    assert "dns-sentinel" not in str(preview)
+    assert not cert.called and not proxy.called
+    assert call("create_proxy_host_with_letsencrypt", args).data["ok"]
+    cert_request = json.loads(cert.calls.last.request.content)["meta"]
+    assert cert_request["dns_provider_credentials"] == "dns-sentinel"
+    assert cert_request["propagation_seconds"] == 30
+    proxy_request = json.loads(proxy.calls.last.request.content)
+    assert all(proxy_request[key] for key in ("http2_support", "hsts_enabled", "hsts_subdomains"))
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_certificate_preview_when_version_probe_is_unavailable(npm, combined):
+    npm.get(f"{NPM}/").mock(side_effect=httpx.ConnectError("offline"))
+    cert = npm.post(f"{NPM}/nginx/certificates")
+    args = {"dry_run": True, "domain_names": ["app.test"]}
+    if combined:
+        args.update(forward_host="app", forward_port=80, forward_scheme="http")
+    tool = "create_proxy_host_with_letsencrypt" if combined else "create_letsencrypt_cert"
+    result = call(tool, args).data
+    preview = result["steps"][0] if combined else result
+    assert "version unknown" in preview["note"]
+    assert preview["json"]["meta"] == {"dns_challenge": False}
+    assert not cert.called

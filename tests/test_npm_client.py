@@ -284,3 +284,52 @@ def test_credential_writes_suppress_upstream_error_bodies(path, payload):
     with pytest.raises(NPMAPIError, match="HTTP 400: request failed") as exc:
         NPMClient().post(path, json=payload)
     assert "with-escapes" not in str(exc.value)
+
+
+@pytest.mark.parametrize("body", ["<html>unavailable</html>", "[]", '{"version":{"major":"invalid"}}'])
+@respx.mock
+def test_npm_version_rejects_malformed_responses(body):
+    respx.get("http://npm.test/api/").respond(200, text=body)
+    with pytest.raises(NPMAPIError, match="HTTP 200: unrecognised version response"):
+        NPMClient().npm_version()
+
+
+@respx.mock
+def test_certificate_schema_rejection_refreshes_cached_version_and_retries():
+    import json
+
+    version = respx.get("http://npm.test/api/").mock(side_effect=[
+        httpx.Response(200, json={"version": {"major": 2, "minor": 12}}),
+        httpx.Response(200, json={"version": {"major": 2, "minor": 13}}),
+    ])
+    respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt"})
+    create = respx.post("http://npm.test/api/nginx/certificates").mock(side_effect=[
+        httpx.Response(400, json={"error": {"message": "additionalProperties: letsencrypt_email"}}),
+        httpx.Response(201, json={"id": 3}),
+    ])
+    client = NPMClient()
+    assert client.npm_version() == (2, 12)
+    meta = {"letsencrypt_email": "test@example.com", "letsencrypt_agree": True, "dns_challenge": False}
+    assert client.post("/nginx/certificates", json={"meta": meta}) == {"id": 3}
+    assert [json.loads(call.request.content)["meta"] for call in create.calls] == [meta, {"dns_challenge": False}]
+    assert client.npm_version() == (2, 13)
+    assert version.call_count == 2
+
+
+@respx.mock
+def test_timeout_budget_includes_first_login_and_401_retry(monkeypatch):
+    ticks = [0]
+    monkeypatch.setattr("nginx_proxy_manager_mcp.npm_client.monotonic", lambda: ticks[0])
+    timeouts = []
+
+    def respond(request):
+        timeouts.append(request.extensions["timeout"]["read"])
+        ticks[0] += 1
+        if request.url.path == "/api/tokens":
+            return httpx.Response(200, json={"token": f"jwt-{ticks[0]}"})
+        return httpx.Response(401) if ticks[0] == 2 else httpx.Response(200, json=[])
+
+    respx.post("http://npm.test/api/tokens").mock(side_effect=respond)
+    respx.get("http://npm.test/api/nginx/certificates").mock(side_effect=respond)
+    assert NPMClient().get("/nginx/certificates", timeout=5) == []
+    assert timeouts == [5, 4, 3, 2]

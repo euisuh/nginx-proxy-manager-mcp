@@ -247,6 +247,7 @@ def test_metrics_publish_configured_expiry_with_http_auth(client):
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain; version=0.0.4")
     assert response.text.splitlines()[-1] == 'npm_certificate_expiry_timestamp_seconds{certificate_id="10"} 2147483647.0'
+    assert 'certificate_id="20"' not in response.text
     assert "internal.example" not in response.text
     client.get.assert_called_once_with("/nginx/certificates", timeout=5)
 

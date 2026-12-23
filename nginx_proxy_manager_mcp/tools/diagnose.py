@@ -120,6 +120,36 @@ class DiagnoseTools:
         ]
         return result
 
+    def exposure_report(self) -> dict:
+        """Map configured proxy routes, redirects and stream listeners to their destinations and flag enabled routes without an attached NPM access list. This read-only report uses NPM configuration only."""
+        lists = {row["id"]: row.get("name") for row in self.client.get("/nginx/access-lists")}
+        groups = {
+            "proxy_hosts": ("domain_names", "forward_scheme", "forward_host", "forward_port", "ssl_forced"),
+            "redirection_hosts": ("domain_names", "forward_scheme", "forward_domain_name", "forward_http_code"),
+            "streams": ("incoming_port", "forwarding_host", "forwarding_port", "tcp_forwarding", "udp_forwarding"),
+        }
+        report: dict[str, list[dict]] = {}
+        for group, fields in groups.items():
+            rows = report[group] = []
+            for host in self.client.get(f"/nginx/{group.replace('_', '-')}"):
+                row = {key: host[key] for key in ("id", "enabled", "certificate_id", *fields) if key in host}
+                list_id = host.get("access_list_id") if group == "proxy_hosts" else None
+                row["access_list_id"] = list_id or None
+                row["access_list_name"] = lists.get(list_id)
+                if group == "proxy_hosts":
+                    row["locations"] = [
+                        {key: location[key] for key in ("path", "forward_scheme", "forward_host", "forward_port") if key in location}
+                        for location in host.get("locations") or []
+                    ]
+                findings = []
+                if list_id and list_id not in lists:
+                    findings.append("access_list_missing")
+                if host.get("enabled") and not list_id:
+                    findings.append("enabled_without_access_list")
+                row["findings"] = findings
+                rows.append(row)
+        return report
+
     def list_expiring_certificates(
         self,
         days: Annotated[StrictInt, Field(description="Expiry window in days, from 1 to 3650; expired certificates are always included.")] = 30,
@@ -173,6 +203,11 @@ def register_diagnose_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool 
             "proxy_hosts": ProxyHostTools(client).list_proxy_hosts(compact=True),
             "redirection_hosts": RedirectionHostTools(client).list_redirection_hosts(compact=True),
         }
+
+    @mcp.resource("npm://exposure", mime_type="application/json")
+    def exposure_report() -> dict:
+        """Map configured routes to upstreams and flag missing NPM access controls."""
+        return tools.exposure_report()
 
     @mcp.resource("npm://certs/expiring", mime_type="application/json")
     def certificate_inventory() -> list[dict]:

@@ -4,6 +4,8 @@ from threading import Lock
 from typing import Any
 from weakref import WeakValueDictionary
 
+from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMConnectionError
+
 
 # NPM backend/schema/paths/nginx/{proxy-hosts,redirection-hosts}/hostID/put.json,
 # streams/streamID/put.json, access-lists/listID/put.json requestBody properties.
@@ -74,7 +76,8 @@ def letsencrypt_payload(
     dns_provider: str | None = None,
     dns_provider_credentials: str | None = None,
     propagation_seconds: int | None = None,
-) -> dict[str, Any]:
+    *, dry_run: bool = False,
+) -> tuple[dict[str, Any], dict[str, str]]:
     """Build a POST /nginx/certificates body for the connected NPM version.
 
     NPM 2.13.0 removed letsencrypt_email/letsencrypt_agree from the certificate meta
@@ -100,11 +103,19 @@ def letsencrypt_payload(
             raise ValueError("wildcard domains need dns_challenge=True; Let's Encrypt has no HTTP-01 for wildcards")
     meta: dict[str, Any] = {"dns_challenge": dns_challenge}
     meta.update({key: value for key, value in dns_fields.items() if value is not None})
-    if client.npm_version() < (2, 13):
+    notes = {}
+    try:
+        version = client.npm_version()
+    except (NPMAPIError, NPMConnectionError):
+        if not dry_run:
+            raise
+        version = (2, 13)
+        notes["note"] = "NPM version unknown; preview omits legacy email and agreement fields."
+    if version < (2, 13):
         if email is None:
             raise ValueError("email is required for Let's Encrypt on NPM versions before 2.13")
         meta.update(letsencrypt_email=email, letsencrypt_agree=True)
-    return {"provider": "letsencrypt", "domain_names": domain_names, "meta": meta}
+    return {"provider": "letsencrypt", "domain_names": domain_names, "meta": meta}, notes
 
 
 def redact_certificate_payload(payload: dict[str, Any]) -> dict[str, Any]:

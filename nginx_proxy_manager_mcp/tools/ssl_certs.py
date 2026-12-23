@@ -50,12 +50,12 @@ class SSLCertTools:
         validate_domain_names(domain_names)
         if email is not None:
             validate_email(email)
-        payload = letsencrypt_payload(
+        payload, notes = letsencrypt_payload(
             self.client, domain_names, email, dns_challenge,
-            dns_provider, dns_provider_credentials, propagation_seconds,
+            dns_provider, dns_provider_credentials, propagation_seconds, dry_run=dry_run,
         )
         if dry_run:
-            return dry_run_preview("POST", "/nginx/certificates", redact_certificate_payload(payload))
+            return {**dry_run_preview("POST", "/nginx/certificates", redact_certificate_payload(payload)), **notes}
         return self.client.post("/nginx/certificates", json=payload)
 
     def get_certificate(self, id: Annotated[StrictInt, Field(description="ID of the certificate, from list_certificates.")]) -> dict:

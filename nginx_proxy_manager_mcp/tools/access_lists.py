@@ -52,15 +52,17 @@ class AccessListTools:
         dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
     ) -> dict:
         """Create an access list containing optional IP allow/deny rules and basic-auth users. Use this to define access controls for hosts; use update_access_list to change an existing list. NPM stores the rules and credentials, while blank passwords preserve the password of an existing username. Returns the created list object with its ID, name, and rules. Set dry_run=True to preview the exact request without changing NPM."""
+        if not name.strip():
+            raise ValueError("name must be non-empty")
         validated_clients = validate_access_clients(clients)
         validated_items = validate_access_items(items)
-        payload = {
+        payload = update_payload("access-lists", {}, {
             "name": name,
             "satisfy_any": satisfy_any,
             "pass_auth": pass_auth,
             "clients": validated_clients,
             "items": validated_items,
-        }
+        })
         if dry_run:
             return dry_run_preview("POST", "/nginx/access-lists", _redact_access_list(payload))
         return _redact_access_list(self.client.post("/nginx/access-lists", json=payload))

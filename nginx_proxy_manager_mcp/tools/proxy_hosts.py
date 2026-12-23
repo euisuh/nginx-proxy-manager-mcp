@@ -1,5 +1,4 @@
 from __future__ import annotations
-from datetime import datetime, timezone
 from typing import Annotated, Optional, TYPE_CHECKING
 
 from pydantic import Field, StrictInt
@@ -11,7 +10,7 @@ if TYPE_CHECKING:
 from nginx_proxy_manager_mcp.npm_client import NPMTimeoutError, NPMConnectionError, NPMAPIError
 from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.filters import filter_items
-from nginx_proxy_manager_mcp.tools.payloads import letsencrypt_payload, resource_update_lock, update_payload
+from nginx_proxy_manager_mcp.tools.payloads import letsencrypt_payload, redact_certificate_payload, resource_update_lock, update_payload
 from nginx_proxy_manager_mcp.tools.previews import dry_run_preview
 from nginx_proxy_manager_mcp.tools.ssl_certs import SSLCertTools
 from nginx_proxy_manager_mcp.validation import (
@@ -123,8 +122,15 @@ class ProxyHostTools:
         allow_websocket_upgrade: Annotated[bool, Field(description="Whether NPM allows WebSocket upgrades.")] = False,
         email: Annotated[Optional[str], Field(description="Let's Encrypt account email. Required on NPM before 2.13; ignored on 2.13+, where NPM uses the NPM user's account email.")] = None,
         dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
+        dns_challenge: Annotated[bool, Field(description="Use DNS-01 validation instead of HTTP-01. Required for wildcard domains; needs dns_provider and dns_provider_credentials.")] = False,
+        dns_provider: Annotated[Optional[str], Field(description="Certbot DNS plugin ID known to NPM, for example cloudflare, route53 or digitalocean. Only with dns_challenge=True.")] = None,
+        dns_provider_credentials: Annotated[Optional[str], Field(description="Credentials file contents for the DNS plugin, for example 'dns_cloudflare_api_token = ...'. Only with dns_challenge=True. The MCP server removes credentials from NPM responses and redacts them in dry-run previews.")] = None,
+        propagation_seconds: Annotated[Optional[StrictInt], Field(description="Seconds to wait for DNS propagation before validation; omit for the plugin default. Only with dns_challenge=True.")] = None,
+        http2_support: Annotated[bool, Field(description="Enable HTTP/2 for TLS connections.")] = False,
+        hsts_enabled: Annotated[bool, Field(description="Send the Strict-Transport-Security header.")] = False,
+        hsts_subdomains: Annotated[bool, Field(description="Include subdomains in the HSTS policy.")] = False,
     ) -> dict:
-        """Request a Let's Encrypt certificate, then create a proxy host using that certificate with HTTPS forced. Use this for a new TLS-enabled proxy; use create_proxy_host when a certificate already exists or HTTPS forcing is not wanted. This triggers a certificate request before creating the host; failures report failed_step and any created certificate. Returns ok plus certificate and proxy_host objects on success. Set dry_run=True to preview the exact request without changing NPM."""
+        """Request a Let's Encrypt certificate, then create a proxy host using that certificate with HTTPS forced. Use this for a new TLS-enabled proxy; use create_proxy_host when a certificate already exists or HTTPS forcing is not wanted. This triggers a certificate request before creating the host; failures report failed_step and any created certificate. Supports DNS-01 for wildcard domains and optional HTTP/2 and HSTS. Returns ok plus certificate and proxy_host objects on success. Set dry_run=True to preview the exact request without changing NPM."""
         validate_domain_names(domain_names)
         validate_forward_scheme(forward_scheme)
         validate_host(forward_host, "forward_host")
@@ -132,7 +138,10 @@ class ProxyHostTools:
         if email is not None:
             validate_email(email)
         validate_optional_positive_id(access_list_id, "access_list_id")
-        cert_payload = letsencrypt_payload(self.client, domain_names, email)
+        cert_payload, notes = letsencrypt_payload(
+            self.client, domain_names, email, dns_challenge,
+            dns_provider, dns_provider_credentials, propagation_seconds, dry_run=dry_run,
+        )
         proxy_payload = {
             "domain_names": domain_names,
             "forward_scheme": forward_scheme,
@@ -145,6 +154,9 @@ class ProxyHostTools:
             "caching_enabled": caching_enabled,
             "allow_websocket_upgrade": allow_websocket_upgrade,
             "advanced_config": "",
+            "http2_support": http2_support,
+            "hsts_enabled": hsts_enabled,
+            "hsts_subdomains": hsts_subdomains,
             "meta": {},
             "locations": [],
         }
@@ -152,34 +164,26 @@ class ProxyHostTools:
             return {
                 "dry_run": True,
                 "steps": [
-                    dry_run_preview("POST", "/nginx/certificates", cert_payload),
+                    {**dry_run_preview("POST", "/nginx/certificates", redact_certificate_payload(cert_payload)), **notes},
                     dry_run_preview("POST", "/nginx/proxy-hosts", proxy_payload),
                 ],
             }
 
-        started = datetime.now(timezone.utc).replace(microsecond=0)
+        certs = SSLCertTools(self.client)
+        previous_ids: set[int] | None = None
         try:
+            previous_ids = {cert["id"] for cert in certs.list_certificates()}
             certificate = self.client.post("/nginx/certificates", json=cert_payload)
         except (NPMAPIError, NPMConnectionError) as exc:
             recovered = None
-            if isinstance(exc, NPMTimeoutError):
+            if isinstance(exc, NPMTimeoutError) and previous_ids is not None:
                 try:
-                    candidates = SSLCertTools(self.client).list_certificates(domain=domain_names[0].rstrip("."))
                     requested = {name.lower().rstrip(".") for name in domain_names}
-                    matches = []
-                    for candidate in candidates:
-                        if candidate.get("provider") != "letsencrypt" or {
-                            name.lower().rstrip(".") for name in candidate.get("domain_names", [])
-                        } != requested:
-                            continue
-                        try:
-                            created = datetime.fromisoformat(str(candidate.get("created_on")).replace("Z", "+00:00"))
-                        except ValueError:
-                            continue
-                        if created.tzinfo is None:
-                            created = created.replace(tzinfo=timezone.utc)
-                        if created >= started:
-                            matches.append(candidate)
+                    matches = [
+                        cert for cert in certs.list_certificates()
+                        if cert["id"] not in previous_ids and cert.get("provider") == "letsencrypt"
+                        and {name.lower().rstrip(".") for name in cert.get("domain_names", [])} == requested
+                    ]
                     if len(matches) == 1:
                         recovered = matches[0]
                 except (NPMAPIError, NPMConnectionError):

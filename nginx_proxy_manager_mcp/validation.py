@@ -37,7 +37,7 @@ def validate_redirect_code(value: int) -> int:
 
 
 def validate_email(value: str) -> str:
-    if not isinstance(value, str) or not _EMAIL_RE.match(value):
+    if not isinstance(value, str) or len(value) > 254 or not _EMAIL_RE.fullmatch(value):
         raise ValueError("email must be a valid email address")
     return value
 

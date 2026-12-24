@@ -70,13 +70,17 @@ class SSLCertTools:
         key: object = None, work: Callable[[], dict] | None = None, step: str = "create_certificate",
     ) -> dict:
         # key/work/step let renewal share the dedupe, capacity, keepalive and job machinery.
-        domains = key if key is not None else _domains(payload["domain_names"])
+        if work is None:
+            assert payload is not None
+            domains = _domains(payload["domain_names"])
+            key = domains
+            work = partial(self._issue_certificate, payload, domains, force_new=force_new)
         steps = [step]
 
         def run() -> dict:
             certificate = None
             try:
-                certificate = work() if work else self._issue_certificate(payload, domains, force_new=force_new)
+                certificate = work()
                 if finish is None or certificate.get("ok") is False:
                     return certificate
                 with self._guard:
@@ -91,14 +95,14 @@ class SSLCertTools:
                 return result
             finally:
                 with self._guard:
-                    self._issuing.remove(domains)
+                    self._issuing.remove(key)
 
         with self._guard:
-            if domains in self._issuing:
+            if key in self._issuing:
                 return {"ok": False, "error": "issuance already in progress"}
             if len(self._issuing) >= 4:
                 return {"ok": False, "error": "certificate issuance is at capacity"}
-            self._issuing.add(domains)
+            self._issuing.add(key)
             if background or ctx is not None:
                 future = self._workers.submit(run)
                 if background:

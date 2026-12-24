@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.payloads import resource_update_lock, update_payload
 from nginx_proxy_manager_mcp.tools.previews import dry_run_preview
+from nginx_proxy_manager_mcp.tools.usage import find_usages, in_use_guard
 from nginx_proxy_manager_mcp.validation import validate_access_clients, validate_access_items, validate_positive_id
 
 
@@ -104,9 +105,11 @@ class AccessListTools:
                 return dry_run_preview("PUT", f"/nginx/access-lists/{id}", _redact_access_list(existing))
             return _redact_access_list(self.client.put(f"/nginx/access-lists/{id}", json=existing))
 
-    def delete_access_list(self, id: Annotated[StrictInt, Field(description="ID of the access list, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> bool | dict:
-        """Permanently delete an access list by ID from NPM. Use update_access_list to retain the list and change its rules; confirm the ID with list_access_lists first. Deletion cannot be undone and may affect hosts that reference the list. Returns True on success. Set dry_run=True to preview the exact request without changing NPM."""
+    def delete_access_list(self, id: Annotated[StrictInt, Field(description="ID of the access list, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False, force: Annotated[bool, Field(description="Delete even if proxy hosts still use the access list.")] = False) -> bool | dict:
+        """Permanently delete an access list by ID from NPM. Use update_access_list to retain the list and change its rules; confirm the ID with list_access_lists first. Refuses and returns {"ok": false, "used_by": [...]} while any proxy host uses the list, unless force=True. Deletion cannot be undone. Returns True on success. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
+        if blocked := in_use_guard(find_usages(self.client, "access_list_id", id, types=("proxy_host",)), force):
+            return blocked
         if dry_run:
             return dry_run_preview("DELETE", f"/nginx/access-lists/{id}")
         return self.client.delete(f"/nginx/access-lists/{id}")

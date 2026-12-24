@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 from nginx_proxy_manager_mcp.npm_client import NPMAPIError, NPMConnectionError
 from nginx_proxy_manager_mcp.tools import register_tools
+from nginx_proxy_manager_mcp.tools.payloads import UPDATE_FIELDS
 from nginx_proxy_manager_mcp.tools.proxy_hosts import ProxyHostTools
 from nginx_proxy_manager_mcp.tools.redirection_hosts import RedirectionHostTools
 from nginx_proxy_manager_mcp.tools.ssl_certs import SSLCertTools
@@ -95,6 +96,9 @@ class DiagnoseTools:
         result: dict[str, Any] = {"configured_expires_on": configured.isoformat()}
         try:
             context = ssl.create_default_context(cafile=os.environ.get("NPM_TLS_PROBE_CAFILE") or None)
+        except OSError as exc:
+            raise ValueError(f"NPM_TLS_PROBE_CAFILE unreadable: {exc}") from exc
+        try:
             with socket.create_connection((target, port), timeout=5) as connection:
                 with context.wrap_socket(connection, server_hostname=domain) as tls:
                     expiry = (tls.getpeercert() or {}).get("notAfter")
@@ -152,6 +156,28 @@ class DiagnoseTools:
             cert for cert in certificates if _matches(domain, cert.get("domain_names", []))
         ]
         return result
+
+    def get_config_snapshot(self) -> dict:
+        """Export the live NPM routing configuration as one JSON document for backup, review or diffing between instances. Covers proxy hosts, redirection hosts, streams and access lists using each resource's writable fields plus its ID. This is read-only and omits advanced_config, certificate private keys, DNS credentials and access-list passwords (only usernames are kept); certificates appear as certificate_id references. Returns an object with proxy_hosts, redirection_hosts, streams and access_lists lists."""
+        def pick(row: dict, resource: str) -> dict:
+            return {key: row[key] for key in ("id", *sorted(UPDATE_FIELDS[resource] - {"advanced_config", "meta"})) if key in row}
+
+        snapshot: dict[str, list[dict]] = {}
+        for key, resource in (("proxy_hosts", "proxy-hosts"), ("redirection_hosts", "redirection-hosts"), ("streams", "streams")):
+            rows = snapshot[key] = []
+            for host in self.client.get(f"/nginx/{resource}"):
+                row = pick(host, resource)
+                if resource == "proxy-hosts":
+                    row["locations"] = [
+                        {k: v for k, v in location.items() if k != "advanced_config"}
+                        for location in row.get("locations") or []
+                    ]
+                rows.append(row)
+        snapshot["access_lists"] = [
+            {**pick(row, "access-lists"), "items": [{"username": item.get("username")} for item in row.get("items") or []]}
+            for row in self.client.get("/nginx/access-lists", params={"expand": "items,clients"})
+        ]
+        return snapshot
 
     def get_exposure_report(
         self,
@@ -276,6 +302,7 @@ def register_diagnose_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool 
     register_tools(mcp, (
         tools.find_host_by_domain,
         tools.get_exposure_report,
+        tools.get_config_snapshot,
         tools.get_certificate_deployment,
         tools.list_expiring_certificates,
     ), read_only)

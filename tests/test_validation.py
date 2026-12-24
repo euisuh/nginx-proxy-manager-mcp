@@ -1,6 +1,7 @@
 import pytest
 
 from nginx_proxy_manager_mcp.validation import (
+    validate_proxy_locations,
     validate_access_clients,
     validate_domain_names,
     validate_forward_scheme,
@@ -136,3 +137,38 @@ def test_ipv6_scope_identifiers_are_rejected(address):
         validate_host(address)
     with pytest.raises(ValueError, match="scope identifier"):
         validate_access_clients([{"directive": "allow", "address": address}])
+
+
+@pytest.mark.parametrize("host", ["my_app", "stack_web_1", "_svc.internal_net"])
+def test_upstream_host_allows_underscores(host):
+    assert validate_host(host, "forward_host", upstream=True) == host
+    with pytest.raises(ValueError):
+        validate_host(host, "forward_host")
+
+
+def test_upstream_host_still_rejects_bad_input():
+    for bad in ["https://x_y", "x_y/path", "a b", "-bad_", "*.x_y"]:
+        with pytest.raises(ValueError):
+            validate_host(bad, "forward_host", upstream=True)
+
+
+def test_location_forward_host_allows_underscore():
+    validate_proxy_locations([{"path": "/a", "forward_scheme": "http", "forward_host": "my_app", "forward_port": 80}])
+
+
+def test_proxy_locations_reject_duplicate_paths():
+    import pytest
+    from nginx_proxy_manager_mcp.validation import validate_proxy_locations
+    row = {"path": "/api", "forward_scheme": "http", "forward_host": "svc", "forward_port": 80}
+    with pytest.raises(ValueError, match="unique"):
+        validate_proxy_locations([row, dict(row)])
+
+
+def test_proxy_location_forward_host_may_carry_literal_path():
+    import pytest
+    from nginx_proxy_manager_mcp.validation import validate_proxy_locations
+    row = {"path": "/api", "forward_scheme": "http", "forward_host": "svc/v1", "forward_port": 80}
+    validate_proxy_locations([row])
+    for bad in ("svc/v 1", "svc/a#b", "/v1", 5):
+        with pytest.raises(ValueError):
+            validate_proxy_locations([{**row, "forward_host": bad}])

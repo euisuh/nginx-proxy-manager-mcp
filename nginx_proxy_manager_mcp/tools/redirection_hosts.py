@@ -171,14 +171,16 @@ class RedirectionHostTools:
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("POST", f"/nginx/redirection-hosts/{id}/enable")
-        return self.client.post(f"/nginx/redirection-hosts/{id}/enable")
+        with resource_update_lock("redirection-hosts", id):
+            return self.client.post(f"/nginx/redirection-hosts/{id}/enable")
 
     def disable_redirection_host(self, id: Annotated[StrictInt, Field(description="ID of the redirection host, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
         """Disable a redirection host by ID while keeping its configuration in NPM. Use delete_redirection_host to remove it; use list_redirection_hosts to check status. This stops the redirect from being served and applies the configuration change. Returns the updated host object. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("POST", f"/nginx/redirection-hosts/{id}/disable")
-        return self.client.post(f"/nginx/redirection-hosts/{id}/disable")
+        with resource_update_lock("redirection-hosts", id):
+            return self.client.post(f"/nginx/redirection-hosts/{id}/disable")
 
 
 def register_redirection_host_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool = False) -> None:

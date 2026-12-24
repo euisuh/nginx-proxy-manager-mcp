@@ -21,5 +21,7 @@ claude mcp add nginx-proxy-manager \
   --env NPM_EMAIL=admin@example.com \
   --env NPM_PASSWORD=replace-me \
   --env MCP_TRANSPORT=stdio \
-  -- /path/to/nginx-proxy-manager-mcp/.venv/bin/python -m nginx_proxy_manager_mcp.server
+  -- uvx nginx-proxy-manager-mcp-server
 ```
+
+From a local checkout, use `-- /path/to/nginx-proxy-manager-mcp/.venv/bin/python -m nginx_proxy_manager_mcp.server` instead.

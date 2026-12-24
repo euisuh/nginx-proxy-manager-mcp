@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import re
+import ssl
+import sys
 from threading import Lock
 from time import monotonic
 from typing import Any
@@ -19,6 +21,21 @@ def omit_fields(value: Any, fields: set[str]) -> Any:
     if isinstance(value, list):
         return [omit_fields(item, fields) for item in value]
     return value
+
+
+def payload_secrets(value: Any) -> list[str]:
+    """Secret strings (and their lines) found in a request payload, for scrubbing error text."""
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key.lower() in _ERROR_SECRETS and isinstance(item, str):
+                found += [item, *(line.strip() for line in item.splitlines() if len(line.strip()) >= 4)]
+            else:
+                found += payload_secrets(item)
+    elif isinstance(value, list):
+        for item in value:
+            found += payload_secrets(item)
+    return found
 
 
 class NPMAPIError(RuntimeError):
@@ -48,6 +65,20 @@ class NPMClient:
         self.token: str | None = None
         self._token_lock = Lock()
         self._version: tuple[int, int] | None = None
+        self._verify = self._tls_verify()
+
+    @staticmethod
+    def _tls_verify() -> ssl.SSLContext | bool:
+        """TLS verification for NPM_URL: NPM_CA_FILE trusts a private CA; NPM_VERIFY_TLS=false disables checks."""
+        ca_file = os.environ.get("NPM_CA_FILE", "").strip()
+        disabled = os.environ.get("NPM_VERIFY_TLS", "").strip().lower() in ("0", "false", "no")
+        if ca_file and disabled:
+            raise ValueError("NPM_CA_FILE and NPM_VERIFY_TLS=false are mutually exclusive")
+        if disabled:
+            print("WARNING: NPM_VERIFY_TLS=false disables TLS verification for NPM_URL", file=sys.stderr)
+            return False
+        # trust_env=False ignores SSL_CERT_FILE, so the CA bundle must be passed explicitly.
+        return ssl.create_default_context(cafile=ca_file) if ca_file else True
 
     def _send(self, method: str, path: str, *, sensitive: bool = False, deadline: float | None = None, **kwargs: Any) -> httpx.Response:
         method = method.upper()
@@ -84,7 +115,7 @@ class NPMClient:
 
     async def _send_bounded(self, method: str, url: str, budget: float, **kwargs: Any) -> httpx.Response:
         async def receive() -> httpx.Response:
-            async with httpx.AsyncClient(trust_env=False) as client:
+            async with httpx.AsyncClient(trust_env=False, verify=self._verify) as client:
                 headers = {**kwargs.pop("headers", {}), "Accept-Encoding": "identity"}
                 async with client.stream(method, url, headers=headers, **kwargs) as response:
                     if response.headers.get("content-encoding", "identity").lower() != "identity":
@@ -172,13 +203,12 @@ class NPMClient:
     def _request(self, method: str, path: str, *, deadline: float | None = None, **kwargs: Any) -> Any:
         payload = kwargs.get("json") or {}
         write = method.upper() != "GET"
-        sensitive = write and (
-            path.startswith(("/nginx/access-lists", "/nginx/certificates"))
-            or (path.startswith(("/nginx/proxy-hosts", "/nginx/redirection-hosts")) and (
-                payload.get("advanced_config")
-                or any(row.get("advanced_config") for row in payload.get("locations") or [] if isinstance(row, dict))
-            ))
+        credentials = write and path.startswith(("/nginx/access-lists", "/nginx/certificates"))
+        directives = write and path.startswith(("/nginx/proxy-hosts", "/nginx/redirection-hosts")) and bool(
+            payload.get("advanced_config")
+            or any(row.get("advanced_config") for row in payload.get("locations") or [] if isinstance(row, dict))
         )
+        sensitive = credentials or directives
         if method.upper() == "POST" and path.startswith("/nginx/certificates"):
             meta = payload.get("meta", {})
             propagation = meta.get("propagation_seconds") or 0
@@ -208,7 +238,8 @@ class NPMClient:
             raise NPMAPIError(method, path, resp.status_code, "bad credentials")
         if not resp.is_success:
             sent_token = resp.request.headers.get("Authorization", "").removeprefix("Bearer ")
-            self._raise_api_error(method, path, resp, [sent_token], sensitive=sensitive)
+            secrets = [sent_token, *(payload_secrets(payload) if credentials else [])]
+            self._raise_api_error(method, path, resp, secrets, sensitive=directives)
         if not resp.content:
             return None
         try:

@@ -282,9 +282,9 @@ def test_structured_error_omits_sensitive_fields_before_stringification():
 def test_credential_writes_suppress_upstream_error_bodies(path, payload):
     respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt"})
     respx.post(f"http://npm.test/api{path}").respond(
-        400, json={"error": {"arbitrary_field": payload}},
+        400, json={"error": {"message": "Rate limited", "arbitrary_field": payload}},
     )
-    with pytest.raises(NPMAPIError, match="HTTP 400: request failed") as exc:
+    with pytest.raises(NPMAPIError, match="HTTP 400: Rate limited") as exc:
         NPMClient().post(path, json=payload)
     assert "with-escapes" not in str(exc.value)
 
@@ -408,3 +408,45 @@ def test_npm_client_disables_environment_proxy(monkeypatch):
     assert NPMClient().get("/nginx/proxy-hosts") == []
     assert len(http.call_args_list) == 2
     assert all(call.kwargs["trust_env"] is False for call in http.call_args_list)
+
+
+def test_ca_file_is_passed_to_httpx(monkeypatch):
+    from unittest.mock import Mock, patch
+    import ssl
+
+    monkeypatch.setenv("NPM_CA_FILE", "/tmp/ca.pem")
+    context = Mock(spec=ssl.SSLContext)
+    with patch("ssl.create_default_context", return_value=context) as create:
+        client = NPMClient()
+    create.assert_called_once_with(cafile="/tmp/ca.pem")
+    assert client._verify is context
+
+
+def test_verify_tls_false_warns_and_disables(monkeypatch, capsys):
+    monkeypatch.setenv("NPM_VERIFY_TLS", "false")
+    assert NPMClient()._verify is False
+    assert "NPM_VERIFY_TLS=false" in capsys.readouterr().err
+
+
+def test_ca_file_and_verify_false_conflict(monkeypatch):
+    monkeypatch.setenv("NPM_CA_FILE", "/tmp/ca.pem")
+    monkeypatch.setenv("NPM_VERIFY_TLS", "false")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        NPMClient()
+
+
+def test_default_verifies_tls():
+    assert NPMClient()._verify is True
+
+
+@respx.mock
+def test_certificate_error_keeps_npm_reason_but_strips_payload_secrets():
+    respx.post("http://npm.test/api/nginx/certificates").respond(
+        400, text="Rate limit hit; dns_cloudflare_api_token = sEcReT-tok-123 rejected",
+    )
+    client = NPMClient()
+    client.token = "jwt"
+    payload = {"meta": {"dns_provider_credentials": "dns_cloudflare_api_token = sEcReT-tok-123"}}
+    with pytest.raises(NPMAPIError, match="Rate limit hit") as exc:
+        client.post("/nginx/certificates", json=payload)
+    assert "sEcReT-tok-123" not in str(exc.value)

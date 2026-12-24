@@ -250,6 +250,7 @@ def test_issuance_skips_ineligible_certificate(tools, client, monkeypatch, cert_
 def test_background_job_reports_certificate_after_unexpected_deployment_failure(tools, client):
     client.get.return_value = []
     client.post.return_value = {"id": 7}
+    client._redact.side_effect = lambda text: text
 
     def finish(cert):
         raise KeyError("private exception detail")
@@ -260,5 +261,84 @@ def test_background_job_reports_certificate_after_unexpected_deployment_failure(
     job = tools.get_certificate_job(job_id)
     assert job == {
         "status": "failed", "step": "create_proxy_host", "completed_steps": ["create_certificate"],
-        "result": {"ok": False, "failed_step": "create_proxy_host", "error": "KeyError", "created_certificate": {"id": 7}},
+        "result": {"ok": False, "failed_step": "create_proxy_host", "error": "'private exception detail'", "created_certificate": {"id": 7}},
     }
+
+
+def test_delete_certificate_blocked_when_in_use(tools, client):
+    data = {
+        "/nginx/proxy-hosts": [{"id": 1, "certificate_id": 5}, {"id": 2, "certificate_id": 9}],
+        "/nginx/redirection-hosts": [{"id": 3, "certificate_id": 5}],
+        "/nginx/streams": [],
+    }
+    client.get.side_effect = lambda path, **kw: data[path]
+    result = tools.delete_certificate(5)
+    assert result["ok"] is False
+    assert result["used_by"] == [{"type": "proxy_host", "id": 1}, {"type": "redirection_host", "id": 3}]
+    client.delete.assert_not_called()
+    assert tools.delete_certificate(5, dry_run=True)["ok"] is False
+
+
+def test_delete_certificate_force_overrides_guard(tools, client):
+    client.get.side_effect = lambda path, **kw: [{"id": 1, "certificate_id": 5}]
+    client.delete.return_value = True
+    assert tools.delete_certificate(5, force=True) is True
+    client.delete.assert_called_once_with("/nginx/certificates/5")
+
+
+def test_renew_certificate_blocks_concurrent_same_id(tools, client):
+    import threading
+    started, release = threading.Event(), threading.Event()
+
+    def slow(*_a, **_k):
+        started.set()
+        release.wait(5)
+        return {"id": 5}
+
+    client.post.side_effect = slow
+    first = tools.renew_certificate(5, background=True)
+    assert started.wait(5)
+    try:
+        assert tools.renew_certificate(5) == {"ok": False, "error": "issuance already in progress"}
+    finally:
+        release.set()
+    assert first["status"] == "running"
+    tools._workers.shutdown(wait=True)
+    assert tools.get_certificate_job(first["job_id"])["status"] == "succeeded"
+    assert client.post.call_count == 1
+
+
+def test_renew_certificate_timeout_is_uncertain(tools, client):
+    from nginx_proxy_manager_mcp.npm_client import NPMTimeoutError
+    client.post.side_effect = NPMTimeoutError("timed out")
+    result = tools.renew_certificate(5)
+    assert result["ok"] is False and result["renewal_uncertain"] is True
+    assert tools.renew_certificate(5)["renewal_uncertain"] is True  # key released after failure
+
+
+def test_renew_certificate_background_job_reports_uncertain(tools, client):
+    from nginx_proxy_manager_mcp.npm_client import NPMTimeoutError
+    client.post.side_effect = NPMTimeoutError("timed out")
+    job = tools.renew_certificate(5, background=True)
+    tools._workers.shutdown(wait=True)
+    status = tools.get_certificate_job(job["job_id"])
+    assert status["status"] == "failed" and status["result"]["renewal_uncertain"] is True
+
+
+def test_background_cert_jobs_run_on_daemon_threads(tools, client):
+    import threading
+    release, seen = threading.Event(), []
+
+    def slow(*_a, **_k):
+        seen.append(threading.current_thread().daemon)
+        release.wait(5)
+        return {"id": 5}
+
+    client.post.side_effect = slow
+    tools.renew_certificate(5, background=True)
+    deadline = threading.Event()
+    while not seen and not deadline.wait(0.01):
+        pass
+    release.set()
+    tools._workers.shutdown(wait=True)
+    assert seen == [True]

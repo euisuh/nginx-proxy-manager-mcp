@@ -310,3 +310,37 @@ def test_exposure_access_rule_order(directive, address, earlier_deny, users, sat
         "clients": [deny, allow] if earlier_deny else [allow, deny],
         "satisfy_any": satisfy_any,
     }) is ineffective
+
+
+def test_config_snapshot_omits_secrets():
+    rows = {
+        "/nginx/proxy-hosts": [{
+            "id": 1, "domain_names": ["a.example.com"], "forward_host": "stack_web_1", "forward_port": 80,
+            "certificate_id": 3, "advanced_config": "secret-directive", "meta": {"x": 1}, "owner_user_id": 1,
+            "locations": [{"path": "/x", "forward_host": "b", "advanced_config": "hidden"}],
+        }],
+        "/nginx/redirection-hosts": [{"id": 2, "domain_names": ["r.example.com"], "forward_domain_name": "a.example.com"}],
+        "/nginx/streams": [{"id": 3, "incoming_port": 25, "forwarding_host": "mail", "forwarding_port": 25}],
+        "/nginx/access-lists": [{
+            "id": 4, "name": "Admins", "clients": [{"address": "10.0.0.0/8", "directive": "allow"}],
+            "items": [{"username": "bob", "password": "hunter2", "hint": "h"}],
+        }],
+    }
+    client = MagicMock()
+    client.get.side_effect = lambda path, **kw: rows[path]
+    snapshot = DiagnoseTools(client).get_config_snapshot()
+    text = json.dumps(snapshot)
+    for leaked in ("secret-directive", "hidden", "hunter2", "owner_user_id", '"meta"'):
+        assert leaked not in text
+    assert snapshot["proxy_hosts"][0]["forward_host"] == "stack_web_1"
+    assert snapshot["proxy_hosts"][0]["certificate_id"] == 3
+    assert snapshot["access_lists"][0]["items"] == [{"username": "bob"}]
+    assert snapshot["streams"][0]["incoming_port"] == 25
+
+
+def test_probe_cafile_error_is_config_error(monkeypatch, tools, data):
+    monkeypatch.setenv("NPM_TLS_PROBE_HOST", "npm-edge.test")
+    monkeypatch.setenv("NPM_TLS_PROBE_CAFILE", "/nonexistent/ca.pem")
+    data["/nginx/certificates/10"] = data["/nginx/certificates"][0]
+    with pytest.raises(ValueError, match="NPM_TLS_PROBE_CAFILE unreadable"):
+        tools.get_certificate_deployment(10, "app.example.com")

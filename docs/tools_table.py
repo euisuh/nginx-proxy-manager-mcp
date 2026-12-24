@@ -22,10 +22,20 @@ CATEGORIES = {
 READ_ONLY_PREFIXES = ("list_", "get_", "find_")
 
 
-def tools_table() -> str:
+def registered_tools() -> list:
     mcp = FastMCP("tools-table")
     register_all(mcp, client=None, read_only=False)
-    tools = asyncio.run(mcp.list_tools())
+    return asyncio.run(mcp.list_tools())
+
+
+def tool_counts() -> tuple[int, int]:
+    """(all tools, read-only tools)."""
+    tools = registered_tools()
+    return len(tools), sum(tool.name.startswith(READ_ONLY_PREFIXES) for tool in tools)
+
+
+def tools_table() -> str:
+    tools = registered_tools()
     rows = ["| Tool | Category | Read-only | Description |", "|---|---|---|---|"]
     for tool in tools:
         module = tool.fn.__module__.rsplit(".", 1)[-1]

@@ -11,6 +11,8 @@ scrape_configs:
       credentials_file: /run/secrets/npm_mcp_bearer_token
 ```
 
+`/metrics` is subject to the Host allowlist. When Prometheus scrapes by service name or pod IP, add that Host, for example `MCP_ALLOWED_HOSTS=nginx-proxy-manager-mcp:8000`, or the scrape gets 403.
+
 `npm_certificate_expiry_timestamp_seconds` reports the configured expiry as Unix time with an NPM `certificate_id` label. Certificates with missing or invalid expiry dates are omitted. If NPM cannot serve the inventory, the scrape fails with HTTP 503. The MCP tool `list_expiring_certificates` lists where each certificate is assigned, including TCP streams.
 
 Alert on configured certificates with fewer than 14 days remaining, including expired certificates.

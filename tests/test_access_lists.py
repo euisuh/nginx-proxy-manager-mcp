@@ -172,3 +172,13 @@ def test_create_access_list_rejects_blank_name(tools, client):
     with pytest.raises(ValueError, match="name must be non-empty"):
         tools.create_access_list("  ")
     client.post.assert_not_called()
+
+
+def test_delete_access_list_blocked_when_in_use(tools, client):
+    client.get.return_value = [{"id": 1, "access_list_id": 7}, {"id": 2, "access_list_id": 0}]
+    result = tools.delete_access_list(7)
+    assert result == {"ok": False, "used_by": [{"type": "proxy_host", "id": 1}], "error": result["error"]}
+    client.get.assert_called_once_with("/nginx/proxy-hosts")
+    client.delete.assert_not_called()
+    client.delete.return_value = True
+    assert tools.delete_access_list(7, force=True) is True

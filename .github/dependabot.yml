@@ -16,3 +16,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # fastmcp is pinned to a major deliberately (pyproject.toml).
+      - dependency-name: fastmcp
+        update-types: ["version-update:semver-major"]

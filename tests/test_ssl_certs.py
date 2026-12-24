@@ -262,3 +262,24 @@ def test_background_job_reports_certificate_after_unexpected_deployment_failure(
         "status": "failed", "step": "create_proxy_host", "completed_steps": ["create_certificate"],
         "result": {"ok": False, "failed_step": "create_proxy_host", "error": "KeyError", "created_certificate": {"id": 7}},
     }
+
+
+def test_delete_certificate_blocked_when_in_use(tools, client):
+    data = {
+        "/nginx/proxy-hosts": [{"id": 1, "certificate_id": 5}, {"id": 2, "certificate_id": 9}],
+        "/nginx/redirection-hosts": [{"id": 3, "certificate_id": 5}],
+        "/nginx/streams": [],
+    }
+    client.get.side_effect = lambda path, **kw: data[path]
+    result = tools.delete_certificate(5)
+    assert result["ok"] is False
+    assert result["used_by"] == [{"type": "proxy_host", "id": 1}, {"type": "redirection_host", "id": 3}]
+    client.delete.assert_not_called()
+    assert tools.delete_certificate(5, dry_run=True)["ok"] is False
+
+
+def test_delete_certificate_force_overrides_guard(tools, client):
+    client.get.side_effect = lambda path, **kw: [{"id": 1, "certificate_id": 5}]
+    client.delete.return_value = True
+    assert tools.delete_certificate(5, force=True) is True
+    client.delete.assert_called_once_with("/nginx/certificates/5")

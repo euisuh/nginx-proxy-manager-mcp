@@ -18,6 +18,7 @@ Run the same checks CI runs before opening a PR:
 
 ```bash
 ruff check .
+mypy
 pytest -q
 docker compose config --quiet
 ```

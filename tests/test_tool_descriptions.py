@@ -30,7 +30,7 @@ def registered_tools():
 
 def test_registered_tool_descriptions_are_complete():
     tools = registered_tools()
-    assert len(tools) == 37
+    assert len(tools) == 38
     assert {"get_exposure_report", "get_certificate_deployment"} <= {tool.name for tool in tools}
 
     for tool in tools:

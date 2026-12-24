@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable
 
 _DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.IGNORECASE)
+_UPSTREAM_LABEL_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _ALLOWED_REDIRECT_CODES = {300, 301, 302, 303, 307, 308}
 _ALLOWED_SCHEMES = {"http", "https"}
@@ -42,7 +43,7 @@ def validate_email(value: str) -> str:
     return value
 
 
-def _validate_hostname(value: str, *, allow_wildcard: bool) -> str:
+def _validate_hostname(value: str, *, allow_wildcard: bool, label_re: re.Pattern[str] = _DOMAIN_LABEL_RE) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError("hostname must be a non-empty string")
     if "://" in value or "/" in value or "?" in value or "#" in value:
@@ -55,12 +56,12 @@ def _validate_hostname(value: str, *, allow_wildcard: bool) -> str:
     if not host or len(host) > 253:
         raise ValueError("hostname must be 1-253 characters")
     labels = host.split(".")
-    if any(not _DOMAIN_LABEL_RE.fullmatch(label) for label in labels):
+    if any(not label_re.fullmatch(label) for label in labels):
         raise ValueError("hostname contains an invalid DNS label")
     return value
 
 
-def validate_host(value: str, field: str = "host") -> str:
+def validate_host(value: str, field: str = "host", *, upstream: bool = False) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{field} must be a non-empty hostname or IP address")
     if "%" in value:
@@ -69,7 +70,9 @@ def validate_host(value: str, field: str = "host") -> str:
         ipaddress.ip_address(value)
     except ValueError:
         try:
-            _validate_hostname(value, allow_wildcard=False)
+            _validate_hostname(
+                value, allow_wildcard=False, label_re=_UPSTREAM_LABEL_RE if upstream else _DOMAIN_LABEL_RE,
+            )
         except ValueError as exc:
             raise ValueError(f"{field} is invalid: {exc}") from None
     return value
@@ -159,7 +162,7 @@ def validate_proxy_locations(locations: list[dict]) -> None:
         if not isinstance(path, str) or not re.fullmatch(r"/(?:[A-Za-z0-9/._~-]|%[0-9A-Fa-f]{2})*", path):
             raise ValueError("location path must be a literal URL path starting with '/'")
         validate_forward_scheme(location["forward_scheme"])
-        validate_host(location["forward_host"], "location forward_host")
+        validate_host(location["forward_host"], "location forward_host", upstream=True)
         validate_port(location["forward_port"], "location forward_port")
         if not isinstance(location.get("advanced_config", ""), str):
             raise ValueError("location advanced_config must be a string")

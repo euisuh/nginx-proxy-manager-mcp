@@ -33,11 +33,11 @@ This server runs either:
 
 ## Features
 
-- 37 MCP tools for common NPM operations (table below).
+- 38 MCP tools for common NPM operations (table below).
 - `dry_run` on all mutating tools to preview NPM requests before applying them.
 - One-shot `create_proxy_host_with_letsencrypt` requests a certificate, then creates an HTTPS-forced proxy host. Both issuance tools reuse a Let's Encrypt certificate with the same normalized domain set and more than 30 days remaining by default and reject concurrent requests for that set. For long DNS-01 requests, use `background=True` and poll `get_certificate_job` with the returned ID.
 - Let's Encrypt over HTTP-01 or DNS-01 (wildcards), with the request shape picked from the NPM version reported by `GET /api/`.
-- `NPM_READ_ONLY=true` registers only the 15 `list_`/`get_`/`find_` tools.
+- `NPM_READ_ONLY=true` registers only the 16 `list_`/`get_`/`find_` tools.
 - JWT auth against the NPM API with in-memory token caching and automatic re-authentication on `401`.
 - Docker sidecar deployment that binds the MCP port to localhost by default.
 - Offline pytest suite with mocked NPM API responses, including end-to-end calls through the MCP protocol layer; CI runs it on Python 3.10–3.14.
@@ -85,6 +85,7 @@ This server runs either:
 | `disable_stream` | Streams |  | Disable a TCP/UDP stream by ID while retaining its forwarding configuration. |
 | `find_host_by_domain` | Diagnostics | yes | Find proxy hosts, redirection hosts, and certificates serving a domain using exact or wildcard matching. |
 | `get_exposure_report` | Diagnostics | yes | Map configured routes to destinations and flag gaps in NPM access controls. |
+| `get_config_snapshot` | Diagnostics | yes | Export the live NPM routing configuration as one JSON document for backup, review or diffing between instances. |
 | `get_certificate_deployment` | Diagnostics | yes | Check the verified TLS leaf served by NPM against the configured expiry and an optional expected fingerprint. |
 | `list_expiring_certificates` | Diagnostics | yes | List certificates expiring within the requested UTC time window, including certificates already expired, sorted by expiry. |
 <!-- tools:end -->
@@ -109,7 +110,7 @@ Competitor facts below come only from their linked READMEs fetched with `gh api 
 
 | Repository | Tool count documented | Dry-run support | Transport | Auth guard |
 |---|---:|---|---|---|
-| [euisuh (this server)](https://github.com/euisuh/nginx-proxy-manager-mcp) | 34 | `dry_run` on all mutating tools | stdio, Streamable HTTP, SSE | HTTP bearer token (`MCP_BEARER_TOKEN`); `/healthz` exempt |
+| [euisuh (this server)](https://github.com/euisuh/nginx-proxy-manager-mcp) | 38 | `dry_run` on all mutating tools | stdio, Streamable HTTP, SSE | HTTP bearer token (`MCP_BEARER_TOKEN`); `/healthz` exempt |
 | [b3nw](https://github.com/b3nw/nginx-proxy-manager-mcp/blob/725d323b96c5d4e88790b8c88ea790a1133fc2d1/README.md) | 14 named tools (13 catalog rows plus `list_instances`) | not documented | stdio, HTTP | HTTP bearer token (`NPM_MCP_AUTH_TOKEN`) |
 | [omichelbraga](https://github.com/omichelbraga/nginx-proxy-manager-mcp/blob/c6568f0f090c8a087ac9f3a56ac468c139e0a3cb/README.md) | 66 | DELETE without `confirm: true` previews affected resources; general `dry_run` not documented | stdio, Streamable HTTP | Optional bearer token (`NPM_MCP_BEARER_TOKEN`); unset means no inbound auth |
 | [drmogie](https://github.com/drmogie/nginx-proxy-manager-mcp/blob/91c4176b544de6b64b9d16ff6dc891a352951145/README.md) | 4 named tools (`npm_status`, `npm_hosts`, `npm_audit_log`, `npm_call`) | Changes show what will be sent and require `confirm`; `dry_run` not documented | not documented | not documented |
@@ -281,6 +282,8 @@ Example client config:
 | Variable | Required | Default | Description |
 |---|---:|---|---|
 | `NPM_URL` | yes | — | Base URL of the NPM admin API (`http://app:81` inside Docker) |
+| `NPM_CA_FILE` | no | system trust | PEM CA bundle path used to verify an HTTPS `NPM_URL` (self-signed or private CA). Mount the file read-only when using Docker. |
+| `NPM_VERIFY_TLS` | no | `true` | `false`, `0`, or `no` disables certificate verification for `NPM_URL` and logs a warning to stderr. Prefer `NPM_CA_FILE`; setting both fails startup. |
 | `NPM_EMAIL` | yes | — | Email of the NPM user the server logs in as (see [NPM credential scope](#npm-credential-scope)) |
 | `NPM_PASSWORD` | yes | — | That user's password |
 | `NPM_READ_ONLY` | no | `false` | `1`, `true`, or `yes` enables read-only tools only. `0`, `false`, or `no` enables all tools. Values are trimmed and case-insensitive. Other values fail startup. |
@@ -291,6 +294,7 @@ Example client config:
 | `MCP_ALLOWED_ORIGINS` | no | unset | Additional exact browser origins, comma-separated. Include the scheme and any non-default port. |
 | `NPM_CERT_REUSE_MIN_DAYS` | no | `30` | A matching certificate must have more than this many days left to be reused. Accepts 0 through 3650. |
 | `NPM_EXPOSURE_PROBE_URL` | no | unset | HTTP origin of the NPM listener for optional no-credentials exposure probes. |
+| `NPM_ALLOW_ADVANCED_CONFIG` | no | `false` | `true` lets create and update tools send raw Nginx `advanced_config` directives. Off by default. |
 | `NPM_TLS_PROBE_HOST` | no | unset | NPM TLS listener hostname or IP as seen by the MCP server. Enables certificate deployment checks. |
 | `NPM_TLS_PROBE_PORT` | no | `443` | HTTPS port reachable from the MCP server. |
 | `NPM_TLS_PROBE_CAFILE` | no | system trust | PEM CA bundle path on the MCP server. Mount the file read-only when using Docker. |
@@ -299,9 +303,11 @@ Example client config:
 
 Set `NPM_READ_ONLY=true` to expose only read-only tools.
 
+`delete_certificate` and `delete_access_list` refuse to run while a host still uses the resource and return `{"ok": false, "used_by": [...]}`; pass `force=True` to override. `get_config_snapshot` exports hosts, redirects, streams and access lists as one JSON document (no passwords, keys or `advanced_config`) for backup or diffing.
+
 Missing required variables make the server exit with a clear error at startup rather than fail on the first API call.
 
-Both HTTP transports expose `GET /healthz`, an unauthenticated liveness endpoint that returns a small JSON response. It does not contact NPM or validate credentials; use it for container and reverse-proxy health checks only.
+Both HTTP transports expose `GET /metrics` (Prometheus certificate expiry gauges, see the [TLS observatory guide](docs/tls-observatory.md)) and `GET /healthz`, an unauthenticated liveness endpoint that returns a small JSON response. It does not contact NPM or validate credentials; use it for container and reverse-proxy health checks only.
 
 ## NPM compatibility
 
@@ -328,7 +334,7 @@ The live CI matrix exercises proxy, redirection, stream, and access-list updates
 ```
 
 - `nginx_proxy_manager_mcp/server.py` validates required env vars, builds the FastMCP app, registers every tool module, and serves Streamable HTTP, SSE, or stdio.
-- `nginx_proxy_manager_mcp/npm_client.py` wraps `httpx`, exchanges the email/password for a JWT on first use, caches the token in memory, and re-authenticates once on `401`. HTTPX environment proxies and CA overrides are disabled. [HTTPX environment variables](https://www.python-httpx.org/environment_variables/) API errors carry bounded, redacted details. Certificate timeouts report uncertain completion.
+- `nginx_proxy_manager_mcp/npm_client.py` wraps `httpx`, exchanges the email/password for a JWT on first use, caches the token in memory, and re-authenticates once on `401`. HTTPX environment proxies and `SSL_CERT_*` CA overrides are disabled; use `NPM_CA_FILE` to trust a private CA. [HTTPX environment variables](https://www.python-httpx.org/environment_variables/) API errors carry bounded, redacted details. Certificate timeouts report uncertain completion.
 - `nginx_proxy_manager_mcp/tools/` keeps one module per NPM resource. Adding a resource means adding one `register_*_tools(mcp, client)` function and one registration line.
 
 Use `/readyz` to check whether the configured NPM account can list proxy hosts. The endpoint returns HTTP 503 if that API call fails and requires the MCP bearer token when configured.

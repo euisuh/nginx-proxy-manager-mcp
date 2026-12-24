@@ -60,7 +60,7 @@ class StreamTools:
     ) -> dict:
         """Create a TCP/UDP port forward from an incoming port to a destination host and port. Use this for raw TCP or UDP forwarding; use proxy-host tools for HTTP/HTTPS domain routing. NPM stores the stream configuration and applies it through normal config handling. Returns the created stream object with its ID, ports, and protocol flags. Set dry_run=True to preview the exact request without changing NPM."""
         validate_port(incoming_port, "incoming_port")
-        validate_host(forwarding_host, "forwarding_host")
+        validate_host(forwarding_host, "forwarding_host", upstream=True)
         validate_port(forwarding_port, "forwarding_port")
         validate_stream_protocols(tcp_forwarding, udp_forwarding)
         payload = {
@@ -89,7 +89,7 @@ class StreamTools:
         if incoming_port is not None:
             validate_port(incoming_port, "incoming_port")
         if forwarding_host is not None:
-            validate_host(forwarding_host, "forwarding_host")
+            validate_host(forwarding_host, "forwarding_host", upstream=True)
         if forwarding_port is not None:
             validate_port(forwarding_port, "forwarding_port")
         with resource_update_lock("streams", id):
@@ -125,14 +125,16 @@ class StreamTools:
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("POST", f"/nginx/streams/{id}/enable")
-        return self.client.post(f"/nginx/streams/{id}/enable")
+        with resource_update_lock("streams", id):
+            return self.client.post(f"/nginx/streams/{id}/enable")
 
     def disable_stream(self, id: Annotated[StrictInt, Field(description="ID of the stream, from the matching list tool.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
         """Disable a TCP/UDP stream by ID while retaining its forwarding configuration. Use delete_stream to remove it; list_streams shows current status. NPM stops forwarding this stream while disabled. Returns the updated stream object. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("POST", f"/nginx/streams/{id}/disable")
-        return self.client.post(f"/nginx/streams/{id}/disable")
+        with resource_update_lock("streams", id):
+            return self.client.post(f"/nginx/streams/{id}/disable")
 
 
 def register_stream_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool = False) -> None:

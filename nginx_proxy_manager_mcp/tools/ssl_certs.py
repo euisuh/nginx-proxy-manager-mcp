@@ -23,6 +23,7 @@ from nginx_proxy_manager_mcp.tools import register_tools
 from nginx_proxy_manager_mcp.tools.filters import filter_items
 from nginx_proxy_manager_mcp.tools.payloads import letsencrypt_payload, redact_certificate_payload
 from nginx_proxy_manager_mcp.tools.previews import dry_run_preview
+from nginx_proxy_manager_mcp.tools.usage import find_usages, in_use_guard
 from nginx_proxy_manager_mcp.validation import validate_domain_names, validate_email, validate_positive_id
 
 
@@ -213,9 +214,11 @@ class SSLCertTools:
         validate_positive_id(id)
         return self.client.get(f"/nginx/certificates/{id}")
 
-    def delete_certificate(self, id: Annotated[StrictInt, Field(description="ID of the certificate to delete, from list_certificates.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> bool | dict:
-        """Permanently delete a certificate by ID, for example one left behind when create_proxy_host_with_letsencrypt fails at the proxy step. NPM also revokes Let's Encrypt certificates on delete and does not detach hosts that use it, so check find_host_by_domain first and detach with update_proxy_host(certificate_id=0). Deletion cannot be undone. Returns True on success. Set dry_run=True to preview the exact request without changing NPM."""
+    def delete_certificate(self, id: Annotated[StrictInt, Field(description="ID of the certificate to delete, from list_certificates.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False, force: Annotated[bool, Field(description="Delete even if proxy hosts, redirection hosts or streams still use the certificate.")] = False) -> bool | dict:
+        """Permanently delete a certificate by ID, for example one left behind when create_proxy_host_with_letsencrypt fails at the proxy step. NPM also revokes Let's Encrypt certificates on delete and does not detach hosts that use it, so this refuses and returns {"ok": false, "used_by": [...]} while any host uses the certificate; detach with update_proxy_host(certificate_id=0) first, or pass force=True. Deletion cannot be undone. Returns True on success. Set dry_run=True to preview the exact request without changing NPM."""
         validate_positive_id(id)
+        if blocked := in_use_guard(find_usages(self.client, "certificate_id", id), force):
+            return blocked
         if dry_run:
             return dry_run_preview("DELETE", f"/nginx/certificates/{id}")
         return self.client.delete(f"/nginx/certificates/{id}")

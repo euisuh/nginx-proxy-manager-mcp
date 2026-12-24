@@ -86,7 +86,7 @@ class ProxyHostTools:
         validate_advanced_config(advanced_config, locations)
         validate_domain_names(domain_names)
         validate_forward_scheme(forward_scheme)
-        validate_host(forward_host, "forward_host")
+        validate_host(forward_host, "forward_host", upstream=True)
         validate_port(forward_port, "forward_port")
         validate_optional_positive_id(certificate_id, "certificate_id")
         validate_optional_positive_id(access_list_id, "access_list_id")
@@ -138,7 +138,7 @@ class ProxyHostTools:
         """Request a Let's Encrypt certificate, then create a proxy host using that certificate with HTTPS forced. Use this for a new TLS-enabled proxy; use create_proxy_host when a certificate already exists or HTTPS forcing is not wanted. This triggers a certificate request before creating the host; failures report failed_step and any created certificate. Supports DNS-01 for wildcard domains and optional HTTP/2 and HSTS. Returns ok plus certificate and proxy_host objects on success. Set dry_run=True to preview the exact request without changing NPM."""
         validate_domain_names(domain_names)
         validate_forward_scheme(forward_scheme)
-        validate_host(forward_host, "forward_host")
+        validate_host(forward_host, "forward_host", upstream=True)
         validate_port(forward_port, "forward_port")
         if email is not None:
             validate_email(email)
@@ -256,7 +256,7 @@ class ProxyHostTools:
         if forward_scheme is not None:
             validate_forward_scheme(forward_scheme)
         if forward_host is not None:
-            validate_host(forward_host, "forward_host")
+            validate_host(forward_host, "forward_host", upstream=True)
         if forward_port is not None:
             validate_port(forward_port, "forward_port")
         validate_optional_positive_id(certificate_id or None, "certificate_id")  # 0 detaches

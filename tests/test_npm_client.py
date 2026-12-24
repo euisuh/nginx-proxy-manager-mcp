@@ -408,3 +408,32 @@ def test_npm_client_disables_environment_proxy(monkeypatch):
     assert NPMClient().get("/nginx/proxy-hosts") == []
     assert len(http.call_args_list) == 2
     assert all(call.kwargs["trust_env"] is False for call in http.call_args_list)
+
+
+def test_ca_file_is_passed_to_httpx(monkeypatch):
+    from unittest.mock import Mock, patch
+    import ssl
+
+    monkeypatch.setenv("NPM_CA_FILE", "/tmp/ca.pem")
+    context = Mock(spec=ssl.SSLContext)
+    with patch("ssl.create_default_context", return_value=context) as create:
+        client = NPMClient()
+    create.assert_called_once_with(cafile="/tmp/ca.pem")
+    assert client._verify is context
+
+
+def test_verify_tls_false_warns_and_disables(monkeypatch, capsys):
+    monkeypatch.setenv("NPM_VERIFY_TLS", "false")
+    assert NPMClient()._verify is False
+    assert "NPM_VERIFY_TLS=false" in capsys.readouterr().err
+
+
+def test_ca_file_and_verify_false_conflict(monkeypatch):
+    monkeypatch.setenv("NPM_CA_FILE", "/tmp/ca.pem")
+    monkeypatch.setenv("NPM_VERIFY_TLS", "false")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        NPMClient()
+
+
+def test_default_verifies_tls():
+    assert NPMClient()._verify is True

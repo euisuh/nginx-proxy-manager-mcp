@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import re
+import ssl
+import sys
 from threading import Lock
 from time import monotonic
 from typing import Any
@@ -48,6 +50,20 @@ class NPMClient:
         self.token: str | None = None
         self._token_lock = Lock()
         self._version: tuple[int, int] | None = None
+        self._verify = self._tls_verify()
+
+    @staticmethod
+    def _tls_verify() -> ssl.SSLContext | bool:
+        """TLS verification for NPM_URL: NPM_CA_FILE trusts a private CA; NPM_VERIFY_TLS=false disables checks."""
+        ca_file = os.environ.get("NPM_CA_FILE", "").strip()
+        disabled = os.environ.get("NPM_VERIFY_TLS", "").strip().lower() in ("0", "false", "no")
+        if ca_file and disabled:
+            raise ValueError("NPM_CA_FILE and NPM_VERIFY_TLS=false are mutually exclusive")
+        if disabled:
+            print("WARNING: NPM_VERIFY_TLS=false disables TLS verification for NPM_URL", file=sys.stderr)
+            return False
+        # trust_env=False ignores SSL_CERT_FILE, so the CA bundle must be passed explicitly.
+        return ssl.create_default_context(cafile=ca_file) if ca_file else True
 
     def _send(self, method: str, path: str, *, sensitive: bool = False, deadline: float | None = None, **kwargs: Any) -> httpx.Response:
         method = method.upper()
@@ -84,7 +100,7 @@ class NPMClient:
 
     async def _send_bounded(self, method: str, url: str, budget: float, **kwargs: Any) -> httpx.Response:
         async def receive() -> httpx.Response:
-            async with httpx.AsyncClient(trust_env=False) as client:
+            async with httpx.AsyncClient(trust_env=False, verify=self._verify) as client:
                 headers = {**kwargs.pop("headers", {}), "Accept-Encoding": "identity"}
                 async with client.stream(method, url, headers=headers, **kwargs) as response:
                     if response.headers.get("content-encoding", "identity").lower() != "identity":

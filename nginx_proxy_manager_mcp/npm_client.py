@@ -23,6 +23,21 @@ def omit_fields(value: Any, fields: set[str]) -> Any:
     return value
 
 
+def payload_secrets(value: Any) -> list[str]:
+    """Secret strings (and their lines) found in a request payload, for scrubbing error text."""
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key.lower() in _ERROR_SECRETS and isinstance(item, str):
+                found += [item, *(line.strip() for line in item.splitlines() if len(line.strip()) >= 4)]
+            else:
+                found += payload_secrets(item)
+    elif isinstance(value, list):
+        for item in value:
+            found += payload_secrets(item)
+    return found
+
+
 class NPMAPIError(RuntimeError):
     """Actionable, redacted error from the Nginx Proxy Manager API."""
 
@@ -188,13 +203,12 @@ class NPMClient:
     def _request(self, method: str, path: str, *, deadline: float | None = None, **kwargs: Any) -> Any:
         payload = kwargs.get("json") or {}
         write = method.upper() != "GET"
-        sensitive = write and (
-            path.startswith(("/nginx/access-lists", "/nginx/certificates"))
-            or (path.startswith(("/nginx/proxy-hosts", "/nginx/redirection-hosts")) and (
-                payload.get("advanced_config")
-                or any(row.get("advanced_config") for row in payload.get("locations") or [] if isinstance(row, dict))
-            ))
+        credentials = write and path.startswith(("/nginx/access-lists", "/nginx/certificates"))
+        directives = write and path.startswith(("/nginx/proxy-hosts", "/nginx/redirection-hosts")) and bool(
+            payload.get("advanced_config")
+            or any(row.get("advanced_config") for row in payload.get("locations") or [] if isinstance(row, dict))
         )
+        sensitive = credentials or directives
         if method.upper() == "POST" and path.startswith("/nginx/certificates"):
             meta = payload.get("meta", {})
             propagation = meta.get("propagation_seconds") or 0
@@ -224,7 +238,8 @@ class NPMClient:
             raise NPMAPIError(method, path, resp.status_code, "bad credentials")
         if not resp.is_success:
             sent_token = resp.request.headers.get("Authorization", "").removeprefix("Bearer ")
-            self._raise_api_error(method, path, resp, [sent_token], sensitive=sensitive)
+            secrets = [sent_token, *(payload_secrets(payload) if credentials else [])]
+            self._raise_api_error(method, path, resp, secrets, sensitive=directives)
         if not resp.content:
             return None
         try:

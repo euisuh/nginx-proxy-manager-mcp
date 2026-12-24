@@ -58,7 +58,7 @@ class SSLCertTools:
             except Exception as exc:
                 if not background:
                     raise
-                result: dict = {"ok": False, "failed_step": steps[-1], "error": type(exc).__name__}
+                result: dict = {"ok": False, "failed_step": steps[-1], "error": self.client._redact(str(exc))[:512] or type(exc).__name__}
                 if certificate is not None:
                     result["reused_certificate" if certificate.get("reused") else "created_certificate"] = certificate
                 return result

@@ -16,7 +16,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Tags: <https://github.c
 - Support DNS-01 and wildcard certificates, including certificate get and delete tools.
 - Fix Let’s Encrypt payloads for NPM 2.13+ and report uncertain completion on timeouts.
 - Add custom proxy locations, advanced host settings, and access-list password preservation.
-- Support Python 3.10+ and cover NPM 2.12 and 2.16 in live CI.
+- Support Python 3.10+ and cover NPM 2.12.6 and 2.17.1 in live CI.
+- Certificate and access-list write errors keep NPM's reason (rate limit, DNS plugin error) with payload secrets scrubbed.
+- Background certificate jobs report the redacted error message, not only the exception class.
+- `/healthz` answers before the Host allowlist, so probes with `Host: <podIP>` work when bound to `0.0.0.0`.
 
 ## [0.6.0] - 2026-10-18
 

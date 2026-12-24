@@ -311,7 +311,7 @@ Both HTTP transports expose `GET /metrics` (Prometheus certificate expiry gauges
 
 ## NPM compatibility
 
-Request bodies follow the JSON schemas in NPM's `backend/schema/` and were checked against tags v2.12.6, v2.13.0, and v2.16.0. NPM rejects unknown fields (`additionalProperties: false`), so version differences matter:
+Request bodies follow the JSON schemas in NPM's `backend/schema/` and were checked against tags v2.12.6, v2.13.0, and v2.16.0; v2.17.1 is covered by live CI only. NPM rejects unknown fields (`additionalProperties: false`), so version differences matter:
 
 - NPM 2.13.0 removed `meta.letsencrypt_email` and `meta.letsencrypt_agree` and uses the NPM user's account email for Let's Encrypt. The server reads the version once from the unauthenticated `GET /api/` and only sends those fields to NPM older than 2.13; there, `email` is required.
 - Update tools send only the fields in NPM's PUT schema (see [#19](https://github.com/euisuh/nginx-proxy-manager-mcp/issues/19)).

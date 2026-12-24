@@ -282,9 +282,9 @@ def test_structured_error_omits_sensitive_fields_before_stringification():
 def test_credential_writes_suppress_upstream_error_bodies(path, payload):
     respx.post("http://npm.test/api/tokens").respond(200, json={"token": "jwt"})
     respx.post(f"http://npm.test/api{path}").respond(
-        400, json={"error": {"arbitrary_field": payload}},
+        400, json={"error": {"message": "Rate limited", "arbitrary_field": payload}},
     )
-    with pytest.raises(NPMAPIError, match="HTTP 400: request failed") as exc:
+    with pytest.raises(NPMAPIError, match="HTTP 400: Rate limited") as exc:
         NPMClient().post(path, json=payload)
     assert "with-escapes" not in str(exc.value)
 
@@ -437,3 +437,16 @@ def test_ca_file_and_verify_false_conflict(monkeypatch):
 
 def test_default_verifies_tls():
     assert NPMClient()._verify is True
+
+
+@respx.mock
+def test_certificate_error_keeps_npm_reason_but_strips_payload_secrets():
+    respx.post("http://npm.test/api/nginx/certificates").respond(
+        400, text="Rate limit hit; dns_cloudflare_api_token = sEcReT-tok-123 rejected",
+    )
+    client = NPMClient()
+    client.token = "jwt"
+    payload = {"meta": {"dns_provider_credentials": "dns_cloudflare_api_token = sEcReT-tok-123"}}
+    with pytest.raises(NPMAPIError, match="Rate limit hit") as exc:
+        client.post("/nginx/certificates", json=payload)
+    assert "sEcReT-tok-123" not in str(exc.value)

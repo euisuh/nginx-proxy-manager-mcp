@@ -71,11 +71,12 @@ def get_http_middleware(host: str, port: int) -> list[Middleware]:
             print(f"ERROR: {setting} requires comma-separated exact values", file=sys.stderr)
             sys.exit(1)
         values.update(extra)
-    return [Middleware(
+    health, *auth = get_sse_middleware()  # /healthz first: probes send Host: <podIP>
+    return [health, Middleware(
         HTTPAllowlistMiddleware,
         hosts={value.lower().encode("ascii") for value in hosts},
         origins={value.encode("ascii") for value in origins},
-    ), *get_sse_middleware()]
+    ), *auth]
 
 
 def register_all(mcp: FastMCP, client: NPMClient, read_only: bool) -> None:

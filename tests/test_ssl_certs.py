@@ -250,6 +250,7 @@ def test_issuance_skips_ineligible_certificate(tools, client, monkeypatch, cert_
 def test_background_job_reports_certificate_after_unexpected_deployment_failure(tools, client):
     client.get.return_value = []
     client.post.return_value = {"id": 7}
+    client._redact.side_effect = lambda text: text
 
     def finish(cert):
         raise KeyError("private exception detail")
@@ -260,7 +261,7 @@ def test_background_job_reports_certificate_after_unexpected_deployment_failure(
     job = tools.get_certificate_job(job_id)
     assert job == {
         "status": "failed", "step": "create_proxy_host", "completed_steps": ["create_certificate"],
-        "result": {"ok": False, "failed_step": "create_proxy_host", "error": "KeyError", "created_certificate": {"id": 7}},
+        "result": {"ok": False, "failed_step": "create_proxy_host", "error": "'private exception detail'", "created_certificate": {"id": 7}},
     }
 
 

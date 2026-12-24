@@ -1,6 +1,6 @@
 # Directory submission drafts
 
-Status: awesome-mcp-servers PR #16295 is open. The other entries are drafts.
+Status: awesome-mcp-servers PR #16295 merged on 2026-10-23. The other entries are drafts.
 The package is on PyPI as `nginx-proxy-manager-mcp-server`.
 Configure `NPM_URL`, `NPM_EMAIL`, and `NPM_PASSWORD` locally before launching;
 never paste credentials into a directory entry. Use `MCP_TRANSPORT=stdio`.

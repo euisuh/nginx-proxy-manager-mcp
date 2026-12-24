@@ -154,3 +154,21 @@ def test_upstream_host_still_rejects_bad_input():
 
 def test_location_forward_host_allows_underscore():
     validate_proxy_locations([{"path": "/a", "forward_scheme": "http", "forward_host": "my_app", "forward_port": 80}])
+
+
+def test_proxy_locations_reject_duplicate_paths():
+    import pytest
+    from nginx_proxy_manager_mcp.validation import validate_proxy_locations
+    row = {"path": "/api", "forward_scheme": "http", "forward_host": "svc", "forward_port": 80}
+    with pytest.raises(ValueError, match="unique"):
+        validate_proxy_locations([row, dict(row)])
+
+
+def test_proxy_location_forward_host_may_carry_literal_path():
+    import pytest
+    from nginx_proxy_manager_mcp.validation import validate_proxy_locations
+    row = {"path": "/api", "forward_scheme": "http", "forward_host": "svc/v1", "forward_port": 80}
+    validate_proxy_locations([row])
+    for bad in ("svc/v 1", "svc/a#b", "/v1", 5):
+        with pytest.raises(ValueError):
+            validate_proxy_locations([{**row, "forward_host": bad}])

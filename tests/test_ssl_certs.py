@@ -323,3 +323,22 @@ def test_renew_certificate_background_job_reports_uncertain(tools, client):
     tools._workers.shutdown(wait=True)
     status = tools.get_certificate_job(job["job_id"])
     assert status["status"] == "failed" and status["result"]["renewal_uncertain"] is True
+
+
+def test_background_cert_jobs_run_on_daemon_threads(tools, client):
+    import threading
+    release, seen = threading.Event(), []
+
+    def slow(*_a, **_k):
+        seen.append(threading.current_thread().daemon)
+        release.wait(5)
+        return {"id": 5}
+
+    client.post.side_effect = slow
+    tools.renew_certificate(5, background=True)
+    deadline = threading.Event()
+    while not seen and not deadline.wait(0.01):
+        pass
+    release.set()
+    tools._workers.shutdown(wait=True)
+    assert seen == [True]

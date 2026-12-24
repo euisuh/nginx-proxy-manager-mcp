@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, wait
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from threading import Lock
+from threading import Lock, Thread
 from typing import Annotated, Optional, TYPE_CHECKING
 from uuid import uuid4
 
@@ -31,13 +31,38 @@ def _domains(names: list[str]) -> frozenset[str]:
     return frozenset(name.lower().rstrip(".") for name in names)
 
 
+class _DaemonPool:
+    """Daemon-thread runner: a slow cert POST must not block interpreter exit (jobs don't survive restarts)."""
+
+    def __init__(self) -> None:
+        self._threads: list[Thread] = []
+
+    def submit(self, fn: Callable[[], dict]) -> Future[dict]:
+        future: Future[dict] = Future()
+
+        def target() -> None:
+            try:
+                future.set_result(fn())
+            except BaseException as exc:  # noqa: BLE001 - delivered through the future
+                future.set_exception(exc)
+
+        thread = Thread(target=target, daemon=True)
+        self._threads = [t for t in self._threads if t.is_alive()] + [thread]
+        thread.start()
+        return future
+
+    def shutdown(self, wait: bool = True) -> None:
+        for thread in self._threads if wait else ():
+            thread.join()
+
+
 class SSLCertTools:
     def __init__(self, client: NPMClient) -> None:
         self.client = client
         self._guard = Lock()
         self._issuing: set[object] = set()
         self._jobs: dict[str, tuple[Future[dict], list[str]]] = {}
-        self._workers = ThreadPoolExecutor(max_workers=4)
+        self._workers = _DaemonPool()
 
     def _run_issuance(
         self, payload: dict | None, background: bool, ctx: Context | None,
@@ -75,11 +100,7 @@ class SSLCertTools:
                 return {"ok": False, "error": "certificate issuance is at capacity"}
             self._issuing.add(domains)
             if background or ctx is not None:
-                try:
-                    future = self._workers.submit(run)
-                except RuntimeError:
-                    self._issuing.remove(domains)
-                    raise
+                future = self._workers.submit(run)
                 if background:
                     job_id = uuid4().hex
                     self._jobs[job_id] = (future, steps)

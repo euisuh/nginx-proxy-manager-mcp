@@ -35,7 +35,7 @@ This project is intentionally small: one MCP server that gives AI assistants saf
 
 ## Next: operational hardening
 
-- Optional allowlist for destructive tools.
+- ~~Optional allowlist for destructive tools~~ shipped as `NPM_DISABLED_TOOLS`.
 - Structured logs with request IDs and redacted credentials.
 
 ## Positioning

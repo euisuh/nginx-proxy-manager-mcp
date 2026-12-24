@@ -287,6 +287,7 @@ Example client config:
 | `NPM_EMAIL` | yes | — | Email of the NPM user the server logs in as (see [NPM credential scope](#npm-credential-scope)) |
 | `NPM_PASSWORD` | yes | — | That user's password |
 | `NPM_READ_ONLY` | no | `false` | `1`, `true`, or `yes` enables read-only tools only. `0`, `false`, or `no` enables all tools. Values are trimmed and case-insensitive. Other values fail startup. |
+| `NPM_DISABLED_TOOLS` | no | empty | Comma-separated tool names or `*` globs to leave unregistered, e.g. `delete_*,renew_certificate`. Applies on top of `NPM_READ_ONLY`. |
 | `MCP_ALLOW_UNAUTHENTICATED` | no | `false` | Allow HTTP or SSE without a bearer token on a non-loopback bind |
 | `MCP_TRANSPORT` | no | `sse` | MCP transport: `http` (alias `streamable-http`), `sse` (legacy), or `stdio` |
 | `MCP_HOST` | no | `127.0.0.1` | Bind address for HTTP and SSE; Docker Compose sets `0.0.0.0` inside the container while publishing only to localhost |

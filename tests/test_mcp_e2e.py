@@ -698,3 +698,32 @@ def test_proxy_timeout_reports_certificate_ownership(npm, force_new):
         assert not issue.called
         assert "created_certificate" not in result
         assert result["reused_certificate"] == {**cert, "reused": True}
+
+
+def test_offline_host_after_write_is_reported_as_failure(npm):
+    stored = {"id": 1, "domain_names": ["a.example"], "meta": {"nginx_online": False, "nginx_err": "dup location"}}
+    npm.get(f"{NPM}/nginx/proxy-hosts/1").respond(200, json=stored)
+    npm.put(f"{NPM}/nginx/proxy-hosts/1").respond(200, json=stored)
+    data = call("update_proxy_host", {"id": 1}).data
+    assert data["ok"] is False and "offline" in data["error"]
+    assert data["host"]["id"] == 1 and "dup location" not in str(data)
+    assert call("get_proxy_host", {"id": 1}, read_only=True).data.get("ok") is None
+
+
+def test_dry_run_preview_marks_hidden_advanced_config(npm, monkeypatch):
+    monkeypatch.setenv("NPM_ALLOW_ADVANCED_CONFIG", "true")
+    data = call("create_proxy_host", {
+        "domain_names": ["a.example"], "forward_scheme": "http", "forward_host": "svc",
+        "forward_port": 80, "advanced_config": "# secret-sentinel", "dry_run": True,
+    }).data
+    assert data["json"]["advanced_config"] == "<hidden: 17 bytes>"
+    assert "secret-sentinel" not in str(data)
+
+
+def test_disabled_tools_patterns_are_not_registered(npm, monkeypatch):
+    monkeypatch.setenv("NPM_DISABLED_TOOLS", "delete_*, renew_certificate")
+    mcp = FastMCP("e2e")
+    register_all(mcp, NPMClient(), False)
+    names = {t.name for t in asyncio.run(mcp.list_tools())}
+    assert "create_proxy_host" in names
+    assert not {n for n in names if n.startswith("delete_")} and "renew_certificate" not in names

@@ -151,18 +151,32 @@ def validate_stream_protocols(tcp_forwarding: bool, udp_forwarding: bool) -> Non
         raise ValueError("at least one of tcp_forwarding or udp_forwarding must be enabled")
 
 
+_LITERAL_PATH = r"/(?:[A-Za-z0-9/._~-]|%[0-9A-Fa-f]{2})*"
+
+
 def validate_proxy_locations(locations: list[dict]) -> None:
     required = {"path", "forward_scheme", "forward_host", "forward_port"}
+    seen: set[str] = set()
     for location in locations:
         if not isinstance(location, dict) or not required <= location.keys():
             raise ValueError("each location requires path, forward_scheme, forward_host and forward_port")
         if location.keys() - required - {"advanced_config"}:
             raise ValueError("location contains unsupported fields")
         path = location["path"]
-        if not isinstance(path, str) or not re.fullmatch(r"/(?:[A-Za-z0-9/._~-]|%[0-9A-Fa-f]{2})*", path):
+        if not isinstance(path, str) or not re.fullmatch(_LITERAL_PATH, path):
             raise ValueError("location path must be a literal URL path starting with '/'")
+        if path in seen:
+            raise ValueError("location paths must be unique")
+        seen.add(path)
         validate_forward_scheme(location["forward_scheme"])
-        validate_host(location["forward_host"], "location forward_host", upstream=True)
+        # NPM stores an upstream path inside forward_host ("svc/v1").
+        forward_host = location["forward_host"]
+        host, slash, upstream_path = (
+            forward_host.partition("/") if isinstance(forward_host, str) else (forward_host, "", "")
+        )
+        validate_host(host, "location forward_host", upstream=True)
+        if slash and not re.fullmatch(_LITERAL_PATH, slash + upstream_path):
+            raise ValueError("location forward_host path must be a literal URL path")
         validate_port(location["forward_port"], "location forward_port")
         if not isinstance(location.get("advanced_config", ""), str):
             raise ValueError("location advanced_config must be a string")

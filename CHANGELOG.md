@@ -6,6 +6,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Tags: <https://github.c
 
 ### 0.7.0 (pending publication)
 
+- `create_*`, `update_*` and `enable_*` tools return `ok: false` with the saved host when NPM reports `meta.nginx_online` false (Nginx rejected the config).
+- Reject duplicate location paths; location `forward_host` may carry an upstream path (`svc/v1`) so NPM-created locations round-trip.
+- Dry-run previews show `advanced_config` as `<hidden: N bytes>` instead of omitting it.
+- Certificate background jobs run on daemon threads, so shutdown no longer waits for a stalled certificate request. Jobs do not survive a restart.
+- Add `NPM_DISABLED_TOOLS` to unregister tools by name or glob.
+
 - The MCP server offers 38 tools for proxy hosts, redirects, streams, access lists, and certificates.
 - Add `get_config_snapshot`, a read-only JSON export of hosts, redirects, streams and access lists without secrets.
 - `delete_certificate` and `delete_access_list` refuse to delete a resource that hosts still use unless `force=True`.

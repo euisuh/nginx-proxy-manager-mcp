@@ -378,7 +378,7 @@ Publishing requires the live NPM matrix to pass. Release builds use pinned actio
 
 Anything that can reach this MCP server has the NPM permissions of the account in `NPM_EMAIL`, so it can change proxy hosts and certificates.
 
-HTTP and SSE accept loopback Host values on any port plus a concrete bind hostname or IP by default. Requests with an Origin header must match an allowed origin. The default origins are `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on `MCP_PORT`. Set `MCP_ALLOWED_HOSTS=mcp.example.com` when a reverse proxy forwards that Host, and add `MCP_ALLOWED_ORIGINS=https://mcp.example.com` if browser clients send that Origin. Native clients can omit Origin. The checks also apply to health and metrics routes. [MCP transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+HTTP and SSE accept loopback Host values on any port plus a concrete bind hostname or IP by default. Requests with an Origin header must match an allowed origin. The default origins are `http://localhost`, `http://127.0.0.1`, and `http://[::1]` on `MCP_PORT`. Set `MCP_ALLOWED_HOSTS=mcp.example.com` when a reverse proxy forwards that Host, and add `MCP_ALLOWED_ORIGINS=https://mcp.example.com` if browser clients send that Origin. Native clients can omit Origin. `/healthz` is exempt from the Host and Origin checks; `/readyz` and `/metrics` are not. [MCP transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
 ### NPM credential scope
 

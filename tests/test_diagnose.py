@@ -336,3 +336,11 @@ def test_config_snapshot_omits_secrets():
     assert snapshot["proxy_hosts"][0]["certificate_id"] == 3
     assert snapshot["access_lists"][0]["items"] == [{"username": "bob"}]
     assert snapshot["streams"][0]["incoming_port"] == 25
+
+
+def test_probe_cafile_error_is_config_error(monkeypatch, tools, data):
+    monkeypatch.setenv("NPM_TLS_PROBE_HOST", "npm-edge.test")
+    monkeypatch.setenv("NPM_TLS_PROBE_CAFILE", "/nonexistent/ca.pem")
+    data["/nginx/certificates/10"] = data["/nginx/certificates"][0]
+    with pytest.raises(ValueError, match="NPM_TLS_PROBE_CAFILE unreadable"):
+        tools.get_certificate_deployment(10, "app.example.com")

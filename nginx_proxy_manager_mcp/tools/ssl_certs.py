@@ -35,21 +35,23 @@ class SSLCertTools:
     def __init__(self, client: NPMClient) -> None:
         self.client = client
         self._guard = Lock()
-        self._issuing: set[frozenset[str]] = set()
+        self._issuing: set[object] = set()
         self._jobs: dict[str, tuple[Future[dict], list[str]]] = {}
         self._workers = ThreadPoolExecutor(max_workers=4)
 
     def _run_issuance(
-        self, payload: dict, background: bool, ctx: Context | None,
+        self, payload: dict | None, background: bool, ctx: Context | None,
         finish: Callable[[dict], dict] | None = None, *, force_new: bool = False,
+        key: object = None, work: Callable[[], dict] | None = None, step: str = "create_certificate",
     ) -> dict:
-        domains = _domains(payload["domain_names"])
-        steps = ["create_certificate"]
+        # key/work/step let renewal share the dedupe, capacity, keepalive and job machinery.
+        domains = key if key is not None else _domains(payload["domain_names"])
+        steps = [step]
 
         def run() -> dict:
             certificate = None
             try:
-                certificate = self._issue_certificate(payload, domains, force_new=force_new)
+                certificate = work() if work else self._issue_certificate(payload, domains, force_new=force_new)
                 if finish is None or certificate.get("ok") is False:
                     return certificate
                 with self._guard:
@@ -223,12 +225,25 @@ class SSLCertTools:
             return dry_run_preview("DELETE", f"/nginx/certificates/{id}")
         return self.client.delete(f"/nginx/certificates/{id}")
 
-    def renew_certificate(self, id: Annotated[StrictInt, Field(description="ID of the certificate to renew, from list_certificates.")], dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False) -> dict:
-        """Request renewal of an existing certificate by ID. Use this for a certificate already managed by NPM; use create_letsencrypt_cert to request a new certificate. This triggers NPM certificate renewal processing and may contact the certificate provider. Returns the certificate operation result, including available certificate fields. Set dry_run=True to preview the exact request without changing NPM."""
+    def renew_certificate(
+        self,
+        id: Annotated[StrictInt, Field(description="ID of the certificate to renew, from list_certificates.")],
+        dry_run: Annotated[bool, Field(description="When True, return the exact request preview without changing NPM.")] = False,
+        background: Annotated[bool, Field(description="Return a job ID immediately; poll with get_certificate_job.")] = False,
+        ctx: Context = None,  # type: ignore[assignment]
+    ) -> dict:
+        """Request renewal of an existing certificate by ID. Use this for a certificate already managed by NPM; use create_letsencrypt_cert to request a new certificate. This triggers NPM certificate renewal processing and may contact the certificate provider; a second renewal of the same ID while one runs returns "already in progress". If the request times out, the result has renewal_uncertain=true: do not retry, check get_certificate expires_on instead (Let's Encrypt limits duplicate certificates to 5 per week). Returns the certificate operation result, including available certificate fields. Set dry_run=True to preview the exact request without changing NPM, or background=True to get a job ID for get_certificate_job."""
         validate_positive_id(id)
         if dry_run:
             return dry_run_preview("POST", f"/nginx/certificates/{id}/renew")
-        return self.client.post(f"/nginx/certificates/{id}/renew")
+
+        def renew() -> dict:
+            try:
+                return self.client.post(f"/nginx/certificates/{id}/renew")
+            except NPMTimeoutError as exc:
+                return {"ok": False, "failed_step": "renew_certificate", "error": str(exc), "renewal_uncertain": True}
+
+        return self._run_issuance(None, background, ctx, key=("renew", id), work=renew, step="renew_certificate")
 
 
 def register_ssl_cert_tools(mcp: FastMCP, client: NPMClient, *, read_only: bool = False, tools: SSLCertTools | None = None) -> None:

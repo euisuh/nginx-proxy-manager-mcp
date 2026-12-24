@@ -96,6 +96,9 @@ class DiagnoseTools:
         result: dict[str, Any] = {"configured_expires_on": configured.isoformat()}
         try:
             context = ssl.create_default_context(cafile=os.environ.get("NPM_TLS_PROBE_CAFILE") or None)
+        except OSError as exc:
+            raise ValueError(f"NPM_TLS_PROBE_CAFILE unreadable: {exc}") from exc
+        try:
             with socket.create_connection((target, port), timeout=5) as connection:
                 with context.wrap_socket(connection, server_hostname=domain) as tls:
                     expiry = (tls.getpeercert() or {}).get("notAfter")

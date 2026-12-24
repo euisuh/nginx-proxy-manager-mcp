@@ -284,3 +284,42 @@ def test_delete_certificate_force_overrides_guard(tools, client):
     client.delete.return_value = True
     assert tools.delete_certificate(5, force=True) is True
     client.delete.assert_called_once_with("/nginx/certificates/5")
+
+
+def test_renew_certificate_blocks_concurrent_same_id(tools, client):
+    import threading
+    started, release = threading.Event(), threading.Event()
+
+    def slow(*_a, **_k):
+        started.set()
+        release.wait(5)
+        return {"id": 5}
+
+    client.post.side_effect = slow
+    first = tools.renew_certificate(5, background=True)
+    assert started.wait(5)
+    try:
+        assert tools.renew_certificate(5) == {"ok": False, "error": "issuance already in progress"}
+    finally:
+        release.set()
+    assert first["status"] == "running"
+    tools._workers.shutdown(wait=True)
+    assert tools.get_certificate_job(first["job_id"])["status"] == "succeeded"
+    assert client.post.call_count == 1
+
+
+def test_renew_certificate_timeout_is_uncertain(tools, client):
+    from nginx_proxy_manager_mcp.npm_client import NPMTimeoutError
+    client.post.side_effect = NPMTimeoutError("timed out")
+    result = tools.renew_certificate(5)
+    assert result["ok"] is False and result["renewal_uncertain"] is True
+    assert tools.renew_certificate(5)["renewal_uncertain"] is True  # key released after failure
+
+
+def test_renew_certificate_background_job_reports_uncertain(tools, client):
+    from nginx_proxy_manager_mcp.npm_client import NPMTimeoutError
+    client.post.side_effect = NPMTimeoutError("timed out")
+    job = tools.renew_certificate(5, background=True)
+    tools._workers.shutdown(wait=True)
+    status = tools.get_certificate_job(job["job_id"])
+    assert status["status"] == "failed" and status["result"]["renewal_uncertain"] is True

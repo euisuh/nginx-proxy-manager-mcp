@@ -14,11 +14,12 @@ This project is intentionally small: one MCP server that gives AI assistants saf
 - Python package build validation on release tags.
 - Smithery and Glama registry metadata files.
 - PyPI package via trusted publishing; listed on Glama, awesome-mcp-servers, the MCP Registry and MCPRush.
-- Integration CI job against a real NPM container (proxy hosts).
+- Live NPM integration CI (CRUD, access lists, certificates) against multiple NPM versions.
+- `/readyz` readiness endpoint that verifies NPM API reachability.
 - Optional bearer-token guard for SSE deployments.
 - Unauthenticated `/healthz` liveness endpoint for SSE sidecars.
 - Safer loopback default for bare SSE runs.
-- Lightweight CI quality gate with Ruff; tests on Python 3.10–3.13.
+- Lightweight CI quality gate with Ruff; tests on Python 3.10–3.14.
 - NPM 2.13+ certificate request shape (version read from `GET /api/`).
 - Let's Encrypt DNS-01 / wildcard certificates; `get_certificate` and `delete_certificate`.
 
@@ -36,8 +37,6 @@ This project is intentionally small: one MCP server that gives AI assistants saf
 
 - Optional allowlist for destructive tools.
 - Structured logs with request IDs and redacted credentials.
-- Readiness endpoint that verifies NPM API reachability without leaking credentials.
-- Extend the live NPM integration tests beyond proxy hosts.
 
 ## Positioning
 

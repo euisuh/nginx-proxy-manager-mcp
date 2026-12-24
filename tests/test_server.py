@@ -105,3 +105,17 @@ def test_healthz_bypasses_host_allowlist_when_bound_to_all_interfaces(monkeypatc
     with TestClient(app, base_url="http://10.1.2.3:8000") as client:
         assert client.get("/healthz").status_code == 200
         assert client.post("/mcp", json={}).status_code == 403
+
+
+def test_metrics_and_readyz_enforce_host_allowlist(monkeypatch):
+    from fastmcp import FastMCP
+    from starlette.testclient import TestClient
+
+    from nginx_proxy_manager_mcp.server import get_http_middleware
+
+    monkeypatch.setenv("MCP_BEARER_TOKEN", "test-token")
+    app = FastMCP("test").http_app(transport="http", middleware=get_http_middleware("0.0.0.0", 8000), json_response=True)
+    with TestClient(app, base_url="http://10.1.2.3:8000") as client:
+        assert client.get("/healthz").status_code == 200
+        for path in ("/metrics", "/readyz"):
+            assert client.get(path, headers={"Authorization": "Bearer test-token"}).status_code == 403

@@ -22,7 +22,9 @@ classifiers = [
 ]
 dependencies = [
   # Newer releases can include raw tool inputs in validation errors and logs.
-  "fastmcp==3.2.4",
+  # FastMCP 4 requires Python 3.11; drop the first pin with 3.10 support.
+  "fastmcp==3.2.4; python_version < '3.11'",
+  "fastmcp==4.2.11; python_version >= '3.11'",
   "httpx>=0.28.1,<1",
 ]
 

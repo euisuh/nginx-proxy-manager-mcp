@@ -34,8 +34,13 @@ class NPMTool(FunctionTool):
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         try:
             return await super().run(arguments)
-        except ValidationError as exc:
-            errors = exc.errors(include_input=False, include_context=False, include_url=False)
+        except Exception as exc:
+            # FastMCP 4 wraps pydantic errors (argument and body) with the raw input
+            # in the message; the original is kept as __cause__.
+            cause = exc if isinstance(exc, ValidationError) else exc.__cause__
+            if not isinstance(cause, ValidationError):
+                raise
+            errors = cause.errors(include_input=False, include_context=False, include_url=False)
             fields = self.parameters.get("properties", {})
             details = [
                 f"{field}: {error['msg']}" if (field := next(iter(error["loc"]), None)) in fields

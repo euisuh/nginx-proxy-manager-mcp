@@ -60,7 +60,7 @@ jobs:
         with:
           python-version: '3.10'
           cache: pip
-      - run: pip install -e . -r requirements-dev.txt fastmcp==3.2.4 httpx==0.28.1
+      - run: pip install -e . -r requirements-dev.txt httpx==0.28.1
       - run: pytest -q
 
   integration:

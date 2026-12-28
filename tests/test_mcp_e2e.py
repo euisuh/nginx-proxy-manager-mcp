@@ -7,9 +7,11 @@ import pytest
 import respx
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import TypeAdapter
 
 from nginx_proxy_manager_mcp.npm_client import NPMClient
 from nginx_proxy_manager_mcp.server import register_all
+from nginx_proxy_manager_mcp.tools import register_tools
 
 NPM = "http://npm.test/api"
 
@@ -727,3 +729,20 @@ def test_disabled_tools_patterns_are_not_registered(npm, monkeypatch):
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     assert "create_proxy_host" in names
     assert not {n for n in names if n.startswith("delete_")} and "renew_certificate" not in names
+
+
+def test_tool_body_validation_errors_hide_upstream_values():
+    def get_thing() -> dict:
+        """Body that fails pydantic validation on upstream data."""
+        return TypeAdapter(int).validate_python("upstream-sentinel")
+
+    mcp = FastMCP("t")
+    register_tools(mcp, [get_thing], read_only=False)
+
+    async def run():
+        async with Client(mcp) as client:
+            await client.call_tool("get_thing", {})
+
+    with pytest.raises(ToolError, match="Invalid tool arguments") as exc:
+        asyncio.run(run())
+    assert "upstream-sentinel" not in str(exc.value)
